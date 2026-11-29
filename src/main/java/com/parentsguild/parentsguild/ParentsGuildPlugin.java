@@ -5,11 +5,15 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.inject.Provides;
+import java.awt.AWTEvent;
 import java.awt.Color;
+import java.awt.Component;
+import java.awt.EventQueue;
 import java.awt.Font;
 import java.awt.Graphics2D;
 import java.awt.Image;
 import java.awt.RenderingHints;
+import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -31,6 +35,8 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,15 +49,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 import javax.imageio.ImageIO;
 import javax.inject.Inject;
 import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
 import lombok.Value;
+import lombok.With;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
@@ -63,6 +72,7 @@ import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.StatChanged;
@@ -83,10 +93,11 @@ import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.widgets.Widget;
-import net.runelite.client.events.NpcLootReceived;
+import net.runelite.client.events.ServerNpcLoot;
 import net.runelite.client.game.ChatIconManager;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.game.ItemStack;
+import net.runelite.client.game.LootManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
@@ -111,6 +122,7 @@ import okhttp3.Response;
 @Slf4j
 @PluginDescriptor(
     name = "ParentsGuild",
+    internalName = "parentsguild",
     description = "ParentsGuild companion for bingo drops and WOM event tracking.",
     tags = {"parentsguild", "bingo", "drops", "wom", "events", "leaderboard"}
 )
@@ -141,11 +153,12 @@ public class ParentsGuildPlugin extends Plugin
     private static final int PLUGIN_SYNC_PANEL_SECONDS = 300;
     private static final int PLUGIN_SYNC_IDLE_SECONDS = 900;
     private static final long PLUGIN_SYNC_RETRY_MAX_MILLIS = TimeUnit.MINUTES.toMillis(5);
-    private static final long XP_METRIC_BATCH_MILLIS = TimeUnit.MINUTES.toMillis(5);
     private static final long LIFETIME_LOOT_BATCH_MILLIS = TimeUnit.MINUTES.toMillis(5);
+    private static final int LIFETIME_LOOT_BATCH_MAX_ENTRIES = 500;
     private static final long LIFETIME_LOOT_RETRY_MILLIS = TimeUnit.MINUTES.toMillis(1);
     private static final long BOARD_IMAGE_REFRESH_DEBOUNCE_MILLIS = 100L;
     private static final String XP_BATCHES_CONFIG_KEY = "pendingXpMetricBatchesV2";
+    private static final String LIFETIME_LOOT_CONFIG_KEY = "pendingLifetimeLootV1";
     private static final long PLUGIN_IMAGE_CACHE_MAX_BYTES = 50L * 1024L * 1024L;
     private static final Map<Integer, String> BINGO_REWARD_CONTAINER_NAMES = Map.of(
         InventoryID.TRAWLER_REWARDINV, "Reward chest: Fishing trawler reward",
@@ -207,6 +220,10 @@ public class ParentsGuildPlugin extends Plugin
     @Inject
     private ItemManager itemManager;
 
+    // Initializes the publisher even when RuneLite's Loot Tracker is disabled.
+    @Inject
+    private LootManager lootManager;
+
     @Inject
     private OkHttpClient okHttpClient;
 
@@ -226,12 +243,24 @@ public class ParentsGuildPlugin extends Plugin
     private final Map<String, Long> seenSubmissionNotificationIds = new ConcurrentHashMap<>();
     private final Map<String, Long> seenCompletionNotificationIds = new ConcurrentHashMap<>();
     private final Map<String, BufferedImage> bingoBoardImageCache = new ConcurrentHashMap<>();
+    private final Set<String> boardImageDiskChecked = ConcurrentHashMap.newKeySet();
+    private final Set<AsyncBufferedImage> observedItemImages = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean nativeBoardArtworkDirty = new AtomicBoolean();
+    private final Map<List<BufferedImage>, BufferedImage> composedMetricImages = new ConcurrentHashMap<>();
+    private final Map<List<BufferedImage>, BufferedImage> composedItemImages = new ConcurrentHashMap<>();
+    private volatile JsonObject bingoBoardArtworkPayload;
+    private final Object xpCheckpointLock = new Object();
+    private ScheduledFuture<?> xpCheckpointTask;
+    private volatile boolean xpCheckpointStopping;
+    private final AtomicBoolean lifetimeLootUploadInFlight = new AtomicBoolean();
+    private final AtomicBoolean attendancePairingPollInFlight = new AtomicBoolean();
     private final Set<String> queuedBoardImageUrls = ConcurrentHashMap.newKeySet();
     private final Map<Integer, Long> completedDropItemDenyCache = new ConcurrentHashMap<>();
     private final Map<Integer, Map<Integer, Integer>> rewardContainerSnapshots = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> inventorySnapshot = new LinkedHashMap<>();
     private final Map<Integer, Long> womWarningMarkers = new ConcurrentHashMap<>();
     private final Map<String, Long> metricLocalGains = new ConcurrentHashMap<>();
+    private final Map<String, String> metricLocalSessionIds = new ConcurrentHashMap<>();
     private final Map<String, PendingXpMetricBatch> pendingXpMetricBatches = new ConcurrentHashMap<>();
     private final Map<String, String> pendingXpBatchByMetric = new ConcurrentHashMap<>();
     private final Map<String, Integer> lastSkillXpByMetricKey = new ConcurrentHashMap<>();
@@ -239,6 +268,8 @@ public class ParentsGuildPlugin extends Plugin
     private final Map<String, Integer> clanChatRankIconIds = new ConcurrentHashMap<>();
     private final Map<String, Long> recentInjectedDiscordMessages = new ConcurrentHashMap<>();
     private final List<QueuedLifetimeLoot> lifetimeLootQueue = new ArrayList<>();
+    private final Object lifetimeLootLock = new Object();
+    private volatile boolean lifetimeLootStopping;
     private final Set<String> metricWomUpdateReminderTileIds = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean womRefreshInFlight = new AtomicBoolean(false);
     private final AtomicBoolean bingoStatusRefreshInFlight = new AtomicBoolean(false);
@@ -247,11 +278,16 @@ public class ParentsGuildPlugin extends Plugin
     private final AtomicBoolean locationHeartbeatInFlight = new AtomicBoolean(false);
     private final AtomicBoolean clanChatRelayPollInFlight = new AtomicBoolean(false);
     private final AtomicBoolean pluginSyncInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean gameSyncAfterFlight = new AtomicBoolean(false);
+    private final AtomicBoolean womBoardUpdateInFlight = new AtomicBoolean(false);
     private volatile long lastConfigWarningAtMillis = 0L;
     private volatile long dropTileEligibilityCacheAtMillis = 0L;
     private volatile Set<Integer> dropTileEligibilityCache = new HashSet<>();
     private volatile Instant pluginStartedAt = Instant.EPOCH;
     private volatile String lastLoggedInRsn = "";
+    private volatile String gameAccount = "";
+    private int lastPickpocketLootTick = -1;
+    private volatile long gameAccountGeneration;
     private volatile NpcInventoryRewardInteraction pendingNpcInventoryRewardInteraction;
     private volatile StorageWithdrawalInteraction pendingStorageWithdrawalInteraction;
     private volatile RecoveryInteraction pendingRecoveryInteraction;
@@ -282,8 +318,304 @@ public class ParentsGuildPlugin extends Plugin
     private volatile boolean bingoMembershipResolved;
     private volatile BingoOverlayState bingoOverlayState = BingoOverlayState.hidden();
     private volatile BingoBoardState bingoBoardState = BingoBoardState.hidden();
+    private volatile long lastBoardSyncMillis;
+    private volatile boolean boardSyncError;
+    private volatile boolean proofRetrySafe;
+    private volatile String proofReceipt = "";
+    private volatile String uiFeedback = "";
+    private volatile long uiFeedbackVersion;
+    private PendingProof pendingProof;
+
+    private static final class PendingProof
+    {
+        final long generation;
+        final String endpoint;
+        final String player;
+        final BingoBoardCell cell;
+        final BingoBoardItem item;
+        final String eventId;
+        final String capturedAt;
+        final byte[] image;
+        boolean retryable;
+
+        PendingProof(long generation, String endpoint, String player, BingoBoardCell cell,
+            BingoBoardItem item, String eventId, String capturedAt, byte[] image)
+        {
+            this.generation = generation;
+            this.endpoint = endpoint;
+            this.player = player;
+            this.cell = cell;
+            this.item = item;
+            this.eventId = eventId;
+            this.capturedAt = capturedAt;
+            this.image = image;
+        }
+    }
+
+    String boardSyncStatus()
+    {
+        final long synced = lastBoardSyncMillis;
+        final String sync = synced == 0 ? boardSyncError ? "Website board sync failed; no successful sync yet" : "Website board: not synced"
+            : (boardSyncError ? "Website board sync failed; showing last successful sync "
+                : System.currentTimeMillis() - synced > 180_000 ? "Website board stale; last successful sync " : "Website board synced ")
+                + relativeSyncTime(System.currentTimeMillis() - synced);
+        return (womBoardUpdateInFlight.get() ? "WOM account progress: update in progress\n" : "")
+            + (gameAccount.isEmpty() && !offlineWomPlayerRsn.isEmpty() ? "Logged out: " + offlineWomPlayerRsn + " (read-only board)\n" : "")
+            + sync + (proofReceipt.isEmpty() ? "" : "\nProof: " + proofReceipt);
+    }
+
+    String uiFeedback()
+    {
+        return uiFeedback;
+    }
+
+    synchronized void showUiFeedback(String message)
+    {
+        uiFeedback = cleanText(message);
+        final long version = ++uiFeedbackVersion;
+        pushPanelState();
+        updateBingoBoardPopup();
+        final ScheduledExecutorService executor = womExecutor;
+        if (executor == null || executor.isShutdown()) return;
+        try { executor.schedule(() -> {
+            synchronized (this)
+            {
+                if (uiFeedbackVersion != version) return;
+                uiFeedback = "";
+            }
+            pushPanelState();
+            updateBingoBoardPopup();
+        }, 10, TimeUnit.SECONDS); }
+        catch (java.util.concurrent.RejectedExecutionException ignored) { /* Plugin is shutting down. */ }
+    }
+
+    String boardSyncTimestampTooltip()
+    {
+        final long synced = lastBoardSyncMillis;
+        if (synced == 0) return boardSyncError ? "Website board sync failed; no successful sync yet." : "Website board has not synced yet.";
+        final String timestamp = DateTimeFormatter.ofLocalizedDateTime(java.time.format.FormatStyle.MEDIUM)
+            .withLocale(java.util.Locale.getDefault()).withZone(java.time.ZoneId.systemDefault())
+            .format(Instant.ofEpochMilli(synced));
+        return "Last successful website board sync: " + timestamp;
+    }
+
+    static String relativeSyncTime(long ageMillis)
+    {
+        final long seconds = Math.max(0L, ageMillis / 1000L);
+        if (seconds < 60) return seconds + "s ago";
+        final long minutes = seconds / 60;
+        if (minutes < 60) return minutes + "m ago";
+        final long hours = minutes / 60;
+        if (hours < 24) return hours + "h ago";
+        return (hours / 24) + "d ago";
+    }
+
+    private synchronized void recordBoardSync(JsonObject payload)
+    {
+        if ((payload.has("ok") && !jsonBoolean(payload, "ok"))
+            || (!(payload.has("active") && payload.has("matched")) && !jsonBoolean(payload, "unchanged")))
+        {
+            proofRetrySafe = false;
+            recordBoardSyncError();
+            return;
+        }
+        proofRetrySafe = supportsProofRetry(payload);
+        if (!proofRetrySafe && pendingProof != null && pendingProof.retryable)
+        {
+            pendingProof = null;
+            proofReceipt = "Proof receipt unknown. Safe retry is no longer available.";
+        }
+        lastBoardSyncMillis = System.currentTimeMillis();
+        boardSyncError = false;
+        updateBingoBoardPopup();
+        pushPanelState();
+    }
+
+    private void recordBoardSyncError()
+    {
+        boardSyncError = true;
+        updateBingoBoardPopup();
+        pushPanelState();
+    }
+
+    static boolean supportsProofRetry(JsonObject board)
+    {
+        final JsonElement capability = board.get("proofRetrySafe");
+        return capability != null && capability.isJsonPrimitive()
+            && capability.getAsJsonPrimitive().isBoolean() && capability.getAsBoolean();
+    }
+
+    synchronized void retryGameSync()
+    {
+        final PendingProof proof = pendingProof;
+        if (proof != null && proof.retryable && proofRetrySafe && proofContextCurrent(proof))
+        {
+            proof.retryable = false;
+            submitTileProof(proof.endpoint, proof.player, proof.cell, proof.item,
+                proof.eventId, proof.capturedAt, proof.image, proof.generation);
+        }
+        requestBingoBoardRefresh(true);
+    }
+
+    private boolean liveGameBoardSync()
+    {
+        return bingoBoardState.isVisible()
+            && (bingoBoardOverlayEnabled || !bingoBoardState.getMetricBaselineWarning().isEmpty());
+    }
+
+    private List<BingoBoardCell> womUpdateTiles()
+    {
+        final BingoBoardState board = bingoBoardState;
+        final List<BingoBoardCell> cells = new ArrayList<>();
+        if (!board.isVisible()) return cells;
+        for (List<BingoBoardCell> row : board.getGrid()) for (BingoBoardCell cell : row)
+        {
+            if (cell == null || cell.isCompleted() || !cell.isRevealed()
+                || !("metric".equals(cell.getTileType()) || "multi_metric".equals(cell.getTileType()))) continue;
+            if (board.isChutesLadders())
+            {
+                final ChutesLaddersState race = board.getRace();
+                if (!("active".equals(race.getStatus()) || "preparing".equals(race.getStatus()))
+                    || !cell.getTileId().equals(race.getCurrentTileId()) || !cell.getVisitId().equals(race.getVisitId())) continue;
+            }
+            else if (!cell.isActionable()) continue;
+            cells.add(cell);
+        }
+        return cells;
+    }
+
+    boolean canUpdateWomFromBoard()
+    {
+        final String player = womUpdatePlayerRsn();
+        return womExecutor != null && !womExecutor.isShutdown() && !player.isEmpty()
+            && (isAttendancePairingConfigured(player) || isOfflineWomContext(player))
+            && !womBoardUpdateInFlight.get() && !womUpdateTiles().isEmpty();
+    }
+
+    String womUpdateTooltip()
+    {
+        if (womBoardUpdateInFlight.get()) return "A WOM update is already in progress.";
+        final String player = womUpdatePlayerRsn();
+        if (player.isEmpty()) return "Log in to identify your account and connect Discord from Profile.";
+        if (!isAttendancePairingConfigured(player) && !isOfflineWomContext(player)) return "Connect Discord from Profile to update WOM.";
+        if (womUpdateTiles().isEmpty()) return "No eligible metric task is available to update.";
+        if (womExecutor == null || womExecutor.isShutdown()) return "WOM updates are unavailable while the plugin is stopped.";
+        return "Log out before updating WOM; log back in afterward.";
+    }
+
+    private String womUpdatePlayerRsn()
+    {
+        if (isGameAccount(lastLoggedInRsn)) return lastLoggedInRsn;
+        return isOfflineWomContext(offlineWomPlayerRsn) ? offlineWomPlayerRsn : "";
+    }
+
+    private boolean isOfflineWomContext(String player)
+    {
+        return gameAccount.isEmpty() && !cleanText(player).isEmpty()
+            && sameNormalizedName(player, offlineWomPlayerRsn)
+            && !offlineWomPairingId.isEmpty() && offlineWomPairingId.equals(attendancePairingId())
+            && !attendancePairingSecret().isEmpty()
+            && sameNormalizedName(player, configManager.getConfiguration("parentsguild", "attendancePairingRsn"));
+    }
+
+    private boolean isBoardReadContextCurrent(String player, long generation)
+    {
+        return generation == gameAccountGeneration && (isGameAccount(player) || isOfflineWomContext(player));
+    }
+
+    boolean gameActionsAvailable()
+    {
+        return !gameAccount.isEmpty() && client.getGameState() == GameState.LOGGED_IN;
+    }
+
+    private Component dialogParent()
+    {
+        return bingoBoardPopup != null && bingoBoardPopup.isVisible() ? bingoBoardPopup : womPanel;
+    }
+
+    void updateWomFromBoard()
+    {
+        SwingUtilities.invokeLater(() -> {
+            if (!canUpdateWomFromBoard()) return;
+            final String player = womUpdatePlayerRsn();
+            final long generation = gameAccountGeneration;
+            final List<BingoBoardCell> cells = womUpdateTiles();
+            if (cells.isEmpty()) return;
+            BingoBoardCell selected = cells.get(0);
+            if (cells.size() > 1)
+            {
+                final List<String> labels = new ArrayList<>();
+                for (int index = 0; index < cells.size(); index++) labels.add((index + 1) + ". " + cells.get(index).getLabel());
+                final Object choice = JOptionPane.showInputDialog(dialogParent(), ParentsGuildUi.dialogMessage("Choose a metric tile to update:"), "Update WOM",
+                    JOptionPane.PLAIN_MESSAGE, null, labels.toArray(), labels.get(0));
+                if (choice == null) return;
+                selected = cells.get(labels.indexOf(choice));
+            }
+            if (!gameAccount.isEmpty())
+            {
+                final int confirmed = JOptionPane.showOptionDialog(dialogParent(),
+                    ParentsGuildUi.dialogMessage("Log out first so Hiscores can publish your XP and KC.\n"
+                        + "Update WOM stays available on the login screen; log back in after the update.\n\n"
+                        + "If you have already logged out since earning this progress, you can update now."),
+                    "Update Wise Old Man", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null,
+                    new String[]{"Update WOM", "Cancel"}, "Cancel");
+                if (confirmed != 0) return;
+            }
+            final BingoBoardCell cell = selected;
+            clientThread.invoke(() -> {
+                final String base = resolveEndpointBase(config.websiteBaseUrl());
+                if (base.isEmpty() || !isBoardReadContextCurrent(player, generation)
+                    || !canUpdateWomFromBoard()
+                    || womUpdateTiles().stream().noneMatch(current -> current.getTileId().equals(cell.getTileId())
+                        && current.getVisitId().equals(cell.getVisitId()))
+                    || !womBoardUpdateInFlight.compareAndSet(false, true)) return;
+                final JsonObject payload = new JsonObject();
+                payload.addProperty("playerRsn", player);
+                payload.addProperty("tileId", cell.getTileId());
+                payload.addProperty("pairingId", attendancePairingId());
+                payload.addProperty("pairingSecret", attendancePairingSecret());
+                pushPanelState();
+                updateBingoBoardPopup();
+                postJsonObjectAsync(base + "/api/integrations/bingo-wom-update.php", payload, response -> {
+                    if (!isBoardReadContextCurrent(player, generation)) return;
+                    womBoardUpdateInFlight.set(false);
+                    requestBingoBoardRefresh(true);
+                    pushPanelState();
+                    updateBingoBoardPopup();
+                    if (jsonBoolean(response, "baselinePending")) SwingUtilities.invokeLater(() -> {
+                        if (generation == gameAccountGeneration) JOptionPane.showMessageDialog(dialogParent(),
+                            ParentsGuildUi.dialogMessage(firstNonBlank(jsonString(response, "message"), "WOM updated. Refreshing your board.")),
+                            "Update WOM", JOptionPane.INFORMATION_MESSAGE);
+                    });
+                }, error -> {
+                    if (!isBoardReadContextCurrent(player, generation)) return;
+                    womBoardUpdateInFlight.set(false);
+                    pushPanelState();
+                    updateBingoBoardPopup();
+                    SwingUtilities.invokeLater(() -> {
+                        if (generation == gameAccountGeneration) JOptionPane.showMessageDialog(dialogParent(),
+                            ParentsGuildUi.dialogMessage(firstNonBlank(error.getMessage(), "Unable to update WOM.")), "Update WOM", JOptionPane.ERROR_MESSAGE);
+                    });
+                });
+            });
+        });
+    }
     private volatile String bingoBoardCachedPayload = "";
     private volatile boolean bingoBoardOverlayEnabled = false;
+    private final Object attendanceLock = new Object();
+    private volatile Map<String, String> attendanceRosterNames = Collections.emptyMap();
+    private volatile AttendanceSessionState attendanceSession = AttendanceSessionState.inactive();
+    private volatile String attendancePairingStatus = "";
+    private volatile String offlineWomPlayerRsn = "";
+    private volatile String offlineWomPairingId = "";
+    private volatile String attendancePairingRequestId = "";
+    private volatile String attendancePairingSecret = "";
+    private volatile long attendancePairingAttempt;
+    private volatile String verifiedAttendancePairingId = "";
+    private volatile int unreadPluginNotifications;
+    private final AtomicBoolean connectedWebsiteOpening = new AtomicBoolean();
+    private volatile boolean attendancePairingChecking;
+    private long attendanceCaptureTick;
     private ScheduledExecutorService womExecutor;
     private ScheduledExecutorService clanChatRelayExecutor;
     private ScheduledFuture<?> womRefreshTask;
@@ -294,6 +626,7 @@ public class ParentsGuildPlugin extends Plugin
     private ScheduledFuture<?> clanChatRelayTask;
     private ScheduledFuture<?> pluginSyncTask;
     private ScheduledFuture<?> lifetimeLootFlushTask;
+    private ScheduledFuture<?> attendancePairingPollTask;
     private ParentsGuildPanel womPanel;
     private NavigationButton womNavigationButton;
     private ParentsGuildBingoOverlay bingoOverlay;
@@ -311,10 +644,20 @@ public class ParentsGuildPlugin extends Plugin
     protected void startUp()
     {
         recentDropEventIds.clear();
-        lifetimeLootQueue.clear();
+        synchronized (lifetimeLootLock)
+        {
+            lifetimeLootQueue.clear();
+        }
         seenSubmissionNotificationIds.clear();
         seenCompletionNotificationIds.clear();
         bingoBoardImageCache.clear();
+        boardImageDiskChecked.clear();
+        observedItemImages.clear();
+        composedMetricImages.clear();
+        composedItemImages.clear();
+        bingoBoardArtworkPayload = null;
+        xpCheckpointStopping = false;
+        lifetimeLootUploadInFlight.set(false);
         queuedBoardImageUrls.clear();
         completedDropItemDenyCache.clear();
         rewardContainerSnapshots.clear();
@@ -328,6 +671,7 @@ public class ParentsGuildPlugin extends Plugin
         inventorySnapshotInitialized = false;
         womWarningMarkers.clear();
         metricLocalGains.clear();
+        metricLocalSessionIds.clear();
         pendingXpMetricBatches.clear();
         pendingXpBatchByMetric.clear();
         metricWomUpdateReminderTileIds.clear();
@@ -370,7 +714,11 @@ public class ParentsGuildPlugin extends Plugin
         bingoOverlayState = BingoOverlayState.hidden();
         bingoBoardState = BingoBoardState.hidden();
         bingoBoardCachedPayload = "";
+        bingoBoardArtworkPayload = null;
         bingoBoardOverlayEnabled = false;
+        attendanceRosterNames = Collections.emptyMap();
+        attendanceSession = AttendanceSessionState.inactive();
+        attendanceCaptureTick = 0L;
         womExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             final Thread thread = new Thread(runnable, "parentsguild-wom");
             thread.setDaemon(true);
@@ -382,30 +730,62 @@ public class ParentsGuildPlugin extends Plugin
             return thread;
         });
         loadPendingXpMetricBatches();
-        womPanel = new ParentsGuildPanel(this);
-        womNavigationButton = buildNavigationButton();
-        clientToolbar.addNavigation(womNavigationButton);
+        lifetimeLootStopping = false;
+        loadPendingLifetimeLoot();
+        final ScheduledExecutorService executor = womExecutor;
+        SwingUtilities.invokeLater(() -> {
+            if (womExecutor == executor)
+            {
+                womPanel = new ParentsGuildPanel(this);
+                womNavigationButton = buildNavigationButton();
+                clientToolbar.addNavigation(womNavigationButton);
+                womPanel.updateState(womPanelState);
+            }
+        });
         bingoOverlay = new ParentsGuildBingoOverlay(this);
         overlayManager.add(bingoOverlay);
         pushPanelState();
-        if (client.getGameState() == GameState.LOGGED_IN)
-        {
-            lastLoggedInRsn = currentLocalPlayerName();
-            restorePendingXpLocalGainsForPlayer(lastLoggedInRsn);
-            requestLoginInitialSync();
-        }
-        else
-        {
-            schedulePluginSyncAfter(PLUGIN_SYNC_IDLE_SECONDS);
-        }
+        clientThread.invoke(() -> {
+            if (client.getGameState() == GameState.LOGGED_IN)
+            {
+                lastLoggedInRsn = currentLocalPlayerName();
+                setGameAccount(lastLoggedInRsn);
+                seedSkillXpBaselines();
+                restorePendingXpLocalGainsForPlayer(lastLoggedInRsn);
+                requestLoginInitialSync();
+            }
+            else
+            {
+                schedulePluginSyncAfter(PLUGIN_SYNC_IDLE_SECONDS);
+            }
+        });
     }
 
     @Override
     protected void shutDown()
     {
-        persistPendingXpMetricBatches();
+        synchronized (this)
+        {
+            pendingProof = null;
+            proofRetrySafe = false;
+            proofReceipt = "";
+            uiFeedback = "";
+            uiFeedbackVersion++;
+        }
+        synchronized (this)
+        {
+            xpCheckpointStopping = true;
+            if (xpCheckpointTask != null) xpCheckpointTask.cancel(false);
+            xpCheckpointTask = null;
+        }
+        synchronized (lifetimeLootLock)
+        {
+            lifetimeLootStopping = true;
+            persistPendingLifetimeLoot();
+        }
+        setGameAccount("");
+        persistPendingXpMetricBatches(true);
         recentDropEventIds.clear();
-        lifetimeLootQueue.clear();
         seenSubmissionNotificationIds.clear();
         seenCompletionNotificationIds.clear();
         queuedBoardImageUrls.clear();
@@ -420,6 +800,7 @@ public class ParentsGuildPlugin extends Plugin
         inventorySnapshotInitialized = false;
         womWarningMarkers.clear();
         metricLocalGains.clear();
+        metricLocalSessionIds.clear();
         pendingXpMetricBatches.clear();
         pendingXpBatchByMetric.clear();
         metricWomUpdateReminderTileIds.clear();
@@ -466,6 +847,11 @@ public class ParentsGuildPlugin extends Plugin
         {
             lifetimeLootFlushTask.cancel(true);
             lifetimeLootFlushTask = null;
+        }
+        if (attendancePairingPollTask != null)
+        {
+            attendancePairingPollTask.cancel(true);
+            attendancePairingPollTask = null;
         }
         if (womRefreshTask != null)
         {
@@ -517,11 +903,7 @@ public class ParentsGuildPlugin extends Plugin
             overlayManager.remove(bingoOverlay);
             bingoOverlay = null;
         }
-        if (bingoBoardPopup != null)
-        {
-            bingoBoardPopup.dispose();
-            bingoBoardPopup = null;
-        }
+        closeBingoBoardPopup();
         womPanel = null;
     }
 
@@ -530,10 +912,17 @@ public class ParentsGuildPlugin extends Plugin
     @Subscribe
     public void onConfigChanged(ConfigChanged event)
     {
-        if (!"parentsguild".equals(event.getGroup()) || XP_BATCHES_CONFIG_KEY.equals(event.getKey()))
+        if (!"parentsguild".equals(event.getGroup()) || XP_BATCHES_CONFIG_KEY.equals(event.getKey())
+            || LIFETIME_LOOT_CONFIG_KEY.equals(event.getKey()))
         {
             return;
         }
+        if (event.getKey().startsWith("attendancePairing"))
+        {
+            pushPanelState();
+            return;
+        }
+        if ("websiteBaseUrl".equals(event.getKey())) setGameAccount("");
 
         if (pluginSyncMode == PluginSyncMode.LEGACY)
         {
@@ -550,9 +939,23 @@ public class ParentsGuildPlugin extends Plugin
     {
         if (event.getGameState() == GameState.LOGGED_IN)
         {
-            lastLoggedInRsn = currentLocalPlayerName();
-            restorePendingXpLocalGainsForPlayer(lastLoggedInRsn);
-            requestLoginInitialSync();
+            clientThread.invokeLater(() -> {
+                if (client.getGameState() != GameState.LOGGED_IN)
+                {
+                    return true;
+                }
+                final String playerRsn = currentLocalPlayerName();
+                if (playerRsn.isEmpty())
+                {
+                    return false;
+                }
+                setGameAccount(playerRsn);
+                seedSkillXpBaselines();
+                restorePendingXpLocalGainsForPlayer(playerRsn);
+                requestLoginInitialSync();
+                pushPanelState();
+                return true;
+            });
             return;
         }
 
@@ -566,6 +969,7 @@ public class ParentsGuildPlugin extends Plugin
             storageInterfaceOpen = false;
             inventorySnapshotInitialized = false;
             metricLocalGains.clear();
+            metricLocalSessionIds.clear();
             lastSkillXpByMetricKey.clear();
             lastAbsoluteMetricCountByKey.clear();
             metricWomUpdateReminderTileIds.clear();
@@ -574,15 +978,25 @@ public class ParentsGuildPlugin extends Plugin
             {
                 requestWomPlayerUpdate(playerRsn);
             }
-            lastLoggedInRsn = "";
+            retainBoardForLogout();
+            verifiedAttendancePairingId = "";
+            pushPanelState();
             clanPanelRevision = "";
             clanPanelRevisionOwner = "";
             clanPanelRefreshSeconds = 0;
-            bingoMembershipResolved = false;
-            bingoOverlayState = BingoOverlayState.hidden();
-            bingoBoardState = BingoBoardState.hidden();
-            bingoBoardCachedPayload = "";
-            updateBingoBoardPopup();
+        }
+    }
+
+    @Subscribe
+    public void onGameTick(GameTick event)
+    {
+        if (!attendanceSession.isActive() || client.getGameState() != GameState.LOGGED_IN)
+        {
+            return;
+        }
+        if (++attendanceCaptureTick % 10L == 0L)
+        {
+            captureVisibleAttendanceMembers();
         }
     }
 
@@ -595,8 +1009,24 @@ public class ParentsGuildPlugin extends Plugin
     @Subscribe
     public void onChatMessage(ChatMessage event)
     {
+        if ((event.getType() == ChatMessageType.GAMEMESSAGE || event.getType() == ChatMessageType.SPAM)
+            && cleanText(Text.removeTags(event.getMessage())).matches("You pick (the )?.+'s? pocket.*"))
+        {
+            lastPickpocketLootTick = client.getTickCount();
+        }
         handleMetricChatMessage(event);
         handleClanChatRelayOutgoing(event);
+    }
+
+    private void seedSkillXpBaselines()
+    {
+        for (Skill skill : Skill.values())
+        {
+            if (skill != Skill.OVERALL)
+            {
+                lastSkillXpByMetricKey.putIfAbsent(metricKeyForSkill(skill), Math.max(0, client.getSkillExperience(skill)));
+            }
+        }
     }
 
     private void handleStatChanged(StatChanged event)
@@ -762,8 +1192,15 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
-        final Integer previousCount = lastAbsoluteMetricCountByKey.put(cleanedMetricKey, absoluteCount);
-        final long gained = previousCount == null || absoluteCount <= previousCount ? 1L : absoluteCount - previousCount;
+        final Integer previousCount = lastAbsoluteMetricCountByKey.get(cleanedMetricKey);
+        if (previousCount != null && absoluteCount <= previousCount)
+        {
+            return;
+        }
+        lastAbsoluteMetricCountByKey.put(cleanedMetricKey, absoluteCount);
+        // A cumulative KC/clue count can include activity from before this landing.
+        final long gained = bingoBoardState.isChutesLadders() || previousCount == null
+            ? 1L : absoluteCount - previousCount;
         applyMetricDelta(cleanedMetricKey, gained, sourceLabel);
     }
 
@@ -795,11 +1232,12 @@ public class ParentsGuildPlugin extends Plugin
                 continue;
             }
 
-            final long localGain = metricLocalGains.merge(tileId, gained, Long::sum);
+            final long localGain = metricLocalGains.merge(metricProgressKey(cell), gained, Long::sum);
+            metricSessionIdFor(cell);
             final long pluginProgress = cell.getRequiredCompletions() > 1
                 ? localGain
                 : Math.max(0L, cell.getProgressValue()) + localGain;
-            submitMetricClaim(endpoint, playerRsn, cell, pluginProgress, gained, sourceLabel);
+            submitMetricClaim(endpoint, playerRsn, cell, pluginProgress, localGain, sourceLabel);
             maybeRemindWomUpdateRequired(cell, pluginProgress);
         }
     }
@@ -828,24 +1266,34 @@ public class ParentsGuildPlugin extends Plugin
         {
             final String tileId = cleanText(cell.getTileId());
             final String cleanedMetricKey = cleanText(cell.getMetricKey());
-            if (tileId.isEmpty() || cleanedMetricKey.isEmpty() || cell.isCompleted() || cell.getTargetValue() <= 0L)
+            if (tileId.isEmpty() || cleanedMetricKey.isEmpty() || !canSubmitToTile(cell, playerRsn) || cell.getTargetValue() <= 0L)
             {
                 continue;
             }
 
-            final long localGain = metricLocalGains.merge(tileId, gained, Long::sum);
+            if (cell.isChutesLadders() && pluginSyncMode == PluginSyncMode.LEGACY)
+            {
+                final long localGain = metricLocalGains.merge(metricProgressKey(cell), gained, Long::sum);
+                metricSessionIdFor(cell);
+                submitMetricClaim(resolveBingoMetricEndpoint(), playerRsn, cell,
+                    Math.max(0L, cell.getProgressValue()) + localGain, localGain, sourceLabel);
+                continue;
+            }
+            final long localGain = metricLocalGains.merge(metricProgressKey(cell), gained, Long::sum);
+            final String metricSessionId = metricSessionIdFor(cell);
             final long pluginProgress = cell.getRequiredCompletions() > 1
                 ? localGain
                 : Math.max(0L, cell.getProgressValue()) + localGain;
-            final String metricBatchKey = xpMetricBatchKey(playerRsn, tileId, cleanedMetricKey, cell.getTargetValue());
+            final String metricBatchKey = xpMetricBatchKey(playerRsn, metricProgressKey(cell), cleanedMetricKey, cell.getTargetValue());
             final String existingEventId = pendingXpBatchByMetric.get(metricBatchKey);
             final PendingXpMetricBatch existing = existingEventId == null ? null : pendingXpMetricBatches.get(existingEventId);
 
-            if (existing != null && !existing.inFlight)
+            if (existing != null && !existing.attempted && metricSessionId.equals(cleanText(existing.metricSessionId)))
             {
                 existing.gainedValue = localGain;
                 existing.pluginProgressValue = pluginProgress;
                 existing.metricLabel = firstNonBlank(cell.getMetricLabel(), cell.getLabel(), sourceLabel);
+                existing.dueAtMillis = now;
             }
             else
             {
@@ -854,20 +1302,22 @@ public class ParentsGuildPlugin extends Plugin
                 batch.metricBatchKey = metricBatchKey;
                 batch.playerRsn = playerRsn;
                 batch.tileId = tileId;
+                batch.visitId = cell.getVisitId();
                 batch.metricKey = cleanedMetricKey;
                 batch.metricLabel = firstNonBlank(cell.getMetricLabel(), cell.getLabel(), sourceLabel);
+                batch.metricSessionId = metricSessionId;
                 batch.gainedValue = localGain;
                 batch.pluginProgressValue = pluginProgress;
                 batch.targetValue = cell.getTargetValue();
                 batch.capturedAtUtc = CAPTURED_AT_FORMAT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS));
                 batch.createdAtMillis = now;
-                batch.dueAtMillis = now + XP_METRIC_BATCH_MILLIS;
+                batch.dueAtMillis = now;
                 pendingXpMetricBatches.put(batch.eventId, batch);
                 pendingXpBatchByMetric.put(metricBatchKey, batch.eventId);
             }
             maybeRemindWomUpdateRequired(cell, pluginProgress);
         }
-        persistPendingXpMetricBatches();
+        schedulePendingXpMetricPersistence();
     }
 
     private synchronized JsonArray dueXpMetricBatches(String playerRsn, long now)
@@ -877,15 +1327,30 @@ public class ParentsGuildPlugin extends Plugin
         pending.sort((left, right) -> Long.compare(left.createdAtMillis, right.createdAtMillis));
         for (PendingXpMetricBatch batch : pending)
         {
-            if (batches.size() >= 50 || batch == null || batch.dueAtMillis > now || !sameNormalizedName(batch.playerRsn, playerRsn))
+            if (batches.size() >= 50 || batch == null || !sameNormalizedName(batch.playerRsn, playerRsn))
             {
                 continue;
             }
 
+            if (cleanText(batch.visitId).isEmpty()
+                ? !bingoBoardState.isVisible() || bingoBoardState.isChutesLadders()
+                : !isCurrentVisit(batch.tileId, batch.visitId))
+            {
+                continue;
+            }
             batch.inFlight = true;
+            batch.attempted = true;
             final JsonObject payload = new JsonObject();
             payload.addProperty("eventId", batch.eventId);
+            if (!cleanText(batch.metricSessionId).isEmpty())
+            {
+                payload.addProperty("metricSessionId", batch.metricSessionId);
+            }
             payload.addProperty("tileId", batch.tileId);
+            if (!cleanText(batch.visitId).isEmpty())
+            {
+                payload.addProperty("visitId", batch.visitId);
+            }
             payload.addProperty("metricKey", batch.metricKey);
             payload.addProperty("metricLabel", batch.metricLabel);
             payload.addProperty("gainedValue", batch.gainedValue);
@@ -896,7 +1361,7 @@ public class ParentsGuildPlugin extends Plugin
         }
         if (batches.size() > 0)
         {
-            persistPendingXpMetricBatches();
+            schedulePendingXpMetricPersistence();
         }
         return batches;
     }
@@ -932,7 +1397,7 @@ public class ParentsGuildPlugin extends Plugin
         }
         if (changed)
         {
-            persistPendingXpMetricBatches();
+            schedulePendingXpMetricPersistence();
         }
     }
 
@@ -957,28 +1422,7 @@ public class ParentsGuildPlugin extends Plugin
                 return;
             }
 
-            for (JsonElement element : parsed.getAsJsonArray())
-            {
-                if (!element.isJsonObject())
-                {
-                    continue;
-                }
-
-                final PendingXpMetricBatch batch = gson.fromJson(element, PendingXpMetricBatch.class);
-                if (!isValidPendingXpMetricBatch(batch))
-                {
-                    continue;
-                }
-
-                batch.inFlight = false;
-                pendingXpMetricBatches.put(batch.eventId, batch);
-                final String currentEventId = pendingXpBatchByMetric.get(batch.metricBatchKey);
-                final PendingXpMetricBatch current = currentEventId == null ? null : pendingXpMetricBatches.get(currentEventId);
-                if (current == null || batch.createdAtMillis >= current.createdAtMillis)
-                {
-                    pendingXpBatchByMetric.put(batch.metricBatchKey, batch.eventId);
-                }
-            }
+            loadPendingXpMetricBatches(parsed.getAsJsonArray());
         }
         catch (RuntimeException ex)
         {
@@ -988,38 +1432,102 @@ public class ParentsGuildPlugin extends Plugin
         }
     }
 
+    private synchronized void loadPendingXpMetricBatches(JsonArray batches)
+    {
+        for (JsonElement element : batches)
+        {
+            if (!element.isJsonObject())
+            {
+                continue;
+            }
+
+            final PendingXpMetricBatch batch = gson.fromJson(element, PendingXpMetricBatch.class);
+            if (!isValidPendingXpMetricBatch(batch))
+            {
+                continue;
+            }
+
+            batch.inFlight = false;
+            batch.attempted = true;
+            pendingXpMetricBatches.put(batch.eventId, batch);
+            final String currentEventId = pendingXpBatchByMetric.get(batch.metricBatchKey);
+            final PendingXpMetricBatch current = currentEventId == null ? null : pendingXpMetricBatches.get(currentEventId);
+            if (current == null || batch.createdAtMillis >= current.createdAtMillis)
+            {
+                pendingXpBatchByMetric.put(batch.metricBatchKey, batch.eventId);
+            }
+        }
+    }
+
     private synchronized void restorePendingXpLocalGainsForPlayer(String playerRsn)
     {
         metricLocalGains.clear();
+        metricLocalSessionIds.clear();
         final String normalizedPlayerRsn = normalizeName(playerRsn);
         if (normalizedPlayerRsn.isEmpty())
         {
             return;
         }
+        final Map<String, PendingXpMetricBatch> newestBatchByProgressKey = new HashMap<>();
         for (PendingXpMetricBatch batch : pendingXpMetricBatches.values())
         {
             if (batch != null && normalizedPlayerRsn.equals(normalizeName(batch.playerRsn)))
             {
-                metricLocalGains.merge(batch.tileId, batch.gainedValue, (existing, value) -> Math.max(existing, value));
+                final String key = cleanText(batch.visitId).isEmpty() ? batch.tileId : batch.tileId + "|" + batch.visitId;
+                final PendingXpMetricBatch newest = newestBatchByProgressKey.get(key);
+                if (newest == null || batch.createdAtMillis > newest.createdAtMillis
+                    || (batch.createdAtMillis == newest.createdAtMillis
+                        && cleanText(batch.metricSessionId).compareTo(cleanText(newest.metricSessionId)) > 0))
+                {
+                    newestBatchByProgressKey.put(key, batch);
+                }
             }
         }
+        for (PendingXpMetricBatch batch : pendingXpMetricBatches.values())
+        {
+            if (batch == null || !normalizedPlayerRsn.equals(normalizeName(batch.playerRsn)))
+            {
+                continue;
+            }
+            final String key = cleanText(batch.visitId).isEmpty() ? batch.tileId : batch.tileId + "|" + batch.visitId;
+            final PendingXpMetricBatch newest = newestBatchByProgressKey.get(key);
+            if (newest != null && Objects.equals(cleanText(batch.metricSessionId), cleanText(newest.metricSessionId)))
+            {
+                metricLocalGains.merge(key, batch.gainedValue, Math::max);
+            }
+        }
+        newestBatchByProgressKey.forEach((key, batch) ->
+            metricLocalSessionIds.put(key, cleanText(batch.metricSessionId)));
     }
 
-    private synchronized void persistPendingXpMetricBatches()
+    private synchronized void schedulePendingXpMetricPersistence()
     {
-        if (configManager == null || writingPendingXpMetricBatches)
-        {
-            return;
-        }
+        if (xpCheckpointStopping || configManager == null || womExecutor == null || xpCheckpointTask != null) return;
+        xpCheckpointTask = womExecutor.schedule(() -> {
+            synchronized (this) { xpCheckpointTask = null; }
+            persistPendingXpMetricBatches(false);
+        }, 250, TimeUnit.MILLISECONDS);
+    }
 
-        writingPendingXpMetricBatches = true;
-        try
+    private void persistPendingXpMetricBatches(boolean shutdown)
+    {
+        synchronized (xpCheckpointLock)
         {
-            configManager.setConfiguration("parentsguild", XP_BATCHES_CONFIG_KEY, gson.toJson(new ArrayList<>(pendingXpMetricBatches.values())));
-        }
-        finally
-        {
-            writingPendingXpMetricBatches = false;
+            if ((!shutdown && xpCheckpointStopping) || configManager == null) return;
+            final List<PendingXpMetricBatch> snapshot = new ArrayList<>();
+            synchronized (this)
+            {
+                for (PendingXpMetricBatch batch : pendingXpMetricBatches.values()) snapshot.add(batch.copy());
+            }
+            writingPendingXpMetricBatches = true;
+            try
+            {
+                configManager.setConfiguration("parentsguild", XP_BATCHES_CONFIG_KEY, gson.toJson(snapshot));
+            }
+            finally
+            {
+                writingPendingXpMetricBatches = false;
+            }
         }
     }
 
@@ -1039,6 +1547,16 @@ public class ParentsGuildPlugin extends Plugin
     private static String xpMetricBatchKey(String playerRsn, String tileId, String metricKey, long targetValue)
     {
         return normalizeName(playerRsn) + "|" + cleanText(tileId) + "|" + cleanText(metricKey) + "|" + targetValue;
+    }
+
+    private String metricSessionIdFor(BingoBoardCell cell)
+    {
+        return metricLocalSessionIds.computeIfAbsent(metricProgressKey(cell), key -> UUID.randomUUID().toString());
+    }
+
+    private static String buildMetricSubmissionEventId()
+    {
+        return UUID.randomUUID().toString();
     }
 
     private void maybeRemindWomUpdateRequired(BingoBoardCell cell, long pluginProgress)
@@ -1061,16 +1579,17 @@ public class ParentsGuildPlugin extends Plugin
     {
         final List<BingoBoardCell> tiles = new ArrayList<>();
         final String cleanedMetricKey = cleanText(metricKey);
-        if (cleanedMetricKey.isEmpty() || !bingoBoardState.isVisible())
+        final BingoBoardState board = bingoBoardState;
+        if (cleanedMetricKey.isEmpty() || !board.isVisible())
         {
             return tiles;
         }
 
-        for (List<BingoBoardCell> row : bingoBoardState.getGrid())
+        for (List<BingoBoardCell> row : board.getGrid())
         {
             for (BingoBoardCell cell : row)
             {
-                if (cell != null
+                if (cell != null && cell.isActionable()
                     && "metric".equals(normalizeName(cell.getTileType()))
                     && cleanedMetricKey.equals(cleanText(cell.getMetricKey()))
                     && !cell.isCompleted())
@@ -1084,13 +1603,23 @@ public class ParentsGuildPlugin extends Plugin
 
     private void submitMetricClaim(String endpoint, String playerRsn, BingoBoardCell cell, long pluginProgress, long localGain, String sourceLabel)
     {
+        if (endpoint.isEmpty() || !canSubmitToTile(cell, playerRsn))
+        {
+            return;
+        }
         final String achievedAtUtc = CAPTURED_AT_FORMAT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS));
-        final String eventId = buildMetricEventId(playerRsn, cell.getTileId(), cell.getMetricKey(), cell.getTargetValue(), achievedAtUtc);
+        final String eventId = buildMetricSubmissionEventId();
         final JsonObject payload = new JsonObject();
         payload.addProperty("source", "runelite_plugin");
         payload.addProperty("eventId", eventId);
+        final String metricSessionId = metricLocalSessionIds.get(metricProgressKey(cell));
+        if (!cleanText(metricSessionId).isEmpty())
+        {
+            payload.addProperty("metricSessionId", metricSessionId);
+        }
         payload.addProperty("playerRsn", playerRsn);
         payload.addProperty("tileId", cell.getTileId());
+        addVisitId(payload, cell);
         payload.addProperty("metricKey", cell.getMetricKey());
         payload.addProperty("metricLabel", firstNonBlank(cell.getMetricLabel(), cell.getLabel(), sourceLabel));
         payload.addProperty("gainedValue", localGain);
@@ -1146,10 +1675,10 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     @Subscribe
-    public void onNpcLootReceived(NpcLootReceived event)
+    public void onServerNpcLoot(ServerNpcLoot event)
     {
-        final String npcName = cleanText(event.getNpc() != null ? event.getNpc().getName() : "");
-        if ("death".equals(normalizeName(npcName)))
+        final String npcName = cleanText(event.getComposition() != null ? event.getComposition().getName() : "");
+        if ("death".equals(normalizeName(npcName)) || lastPickpocketLootTick == client.getTickCount())
         {
             return;
         }
@@ -1258,6 +1787,9 @@ public class ParentsGuildPlugin extends Plugin
 
     private void requestLoginInitialSync()
     {
+        verifiedAttendancePairingId = "";
+        unreadPluginNotifications = 0;
+        verifySavedAttendancePairing();
         requestLoginSyncAttempt();
     }
 
@@ -1270,7 +1802,8 @@ public class ParentsGuildPlugin extends Plugin
             schedulePluginSyncAfter(5L);
             return;
         }
-        lastLoggedInRsn = playerName;
+        setGameAccount(playerName);
+        pushPanelState();
         if (pluginSyncMode != PluginSyncMode.LEGACY)
         {
             requestPluginSync(true);
@@ -1291,6 +1824,7 @@ public class ParentsGuildPlugin extends Plugin
         rescheduleWomRefresh();
         rescheduleBingoStatusRefresh();
         rescheduleBingoBoardRefresh();
+        requestBingoBoardRefresh(false);
         rescheduleLocationHeartbeat();
         rescheduleLocationSettingsRefresh();
         rescheduleClanChatRelay();
@@ -1322,27 +1856,25 @@ public class ParentsGuildPlugin extends Plugin
         {
             return;
         }
-        if (client.getGameState() != GameState.LOGGED_IN)
-        {
-            schedulePluginSyncAfter(PLUGIN_SYNC_IDLE_SECONDS);
-            return;
-        }
         if (!pluginSyncInFlight.compareAndSet(false, true))
         {
+            if (manual) gameSyncAfterFlight.set(true);
             return;
         }
 
         clientThread.invoke(() -> {
             final String playerRsn = currentLocalPlayerName();
-            if (playerRsn.isEmpty() || womExecutor == null)
+            if (client.getGameState() != GameState.LOGGED_IN || playerRsn.isEmpty() || womExecutor == null)
             {
                 pluginSyncInFlight.set(false);
-                schedulePluginSyncAfter(PLUGIN_SYNC_ACTIVE_SECONDS);
+                schedulePluginSyncAfter(PLUGIN_SYNC_IDLE_SECONDS);
                 return;
             }
 
+            setGameAccount(playerRsn);
+            final long generation = gameAccountGeneration;
             final JsonObject requestPayload = buildPluginSyncRequest(playerRsn);
-            womExecutor.execute(() -> performPluginSync(resolvePluginSyncEndpoint(), requestPayload, manual));
+            womExecutor.execute(() -> performPluginSync(resolvePluginSyncEndpoint(), requestPayload, manual, generation));
         });
     }
 
@@ -1350,6 +1882,12 @@ public class ParentsGuildPlugin extends Plugin
     {
         final JsonObject payload = new JsonObject();
         payload.addProperty("protocolVersion", PLUGIN_SYNC_PROTOCOL_VERSION);
+        final JsonArray gameTypes = new JsonArray();
+        gameTypes.add("bingo");
+        gameTypes.add("chutes_ladders");
+        final JsonObject capabilities = new JsonObject();
+        capabilities.add("gameTypes", gameTypes);
+        payload.add("capabilities", capabilities);
         payload.addProperty("playerRsn", playerRsn);
         payload.addProperty("panelRevision", normalizeName(playerRsn).equals(clanPanelRevisionOwner) ? clanPanelRevision : "");
         payload.addProperty("bingoRevision", bingoBoardRevision);
@@ -1357,8 +1895,14 @@ public class ParentsGuildPlugin extends Plugin
         payload.addProperty("settingsRevision", pluginSyncSettingsRevision);
         payload.addProperty("chatCursor", clanChatRelayCursor);
         payload.addProperty("chatCursorInitialized", clanChatRelayCursorInitialized);
+        if (attendancePairingRequestId.isEmpty() && !attendancePairingId().isEmpty() && !attendancePairingSecret().isEmpty())
+        {
+            final JsonObject authorization = new JsonObject();
+            authorization.addProperty("requestId", attendancePairingId());
+            authorization.addProperty("pairingSecret", attendancePairingSecret());
+            payload.add("pluginAuthorization", authorization);
+        }
 
-        final boolean bingoEnabled = config.showBingoOverlay() || config.enableBingoDrops() || config.enableBingoMetricTracking() || bingoBoardOverlayEnabled;
         final boolean configuredClanChatActive = isConfiguredClanChatChannel(ChatMessageType.CLAN_CHAT);
         // The first sync learns the configured clan name. It never requests a
         // relay lease until the local channel has been verified against it.
@@ -1368,11 +1912,13 @@ public class ParentsGuildPlugin extends Plugin
         final boolean relayCheck = configuredClanChatActive
             && now - lastClanChatRelayOutgoingCheckAtMillis >= TimeUnit.SECONDS.toMillis(clanChatRelayOutgoingCheckSeconds);
         final JsonObject features = new JsonObject();
-        features.addProperty("panel", config.enableWomEventTracking() || bingoEnabled);
-        features.addProperty("bingo", bingoEnabled);
+        features.addProperty("panel", true);
+        features.addProperty("pluginInbox", true);
+        features.addProperty("bingo", true);
         // Drop eligibility is derived from this cached board so drop captures do
         // not need a second request immediately after a loot event.
-        features.addProperty("bingoBoard", bingoBoardOverlayEnabled || config.showBingoOverlay() || config.enableBingoMetricTracking() || config.enableBingoDrops());
+        features.addProperty("bingoBoard", true);
+        features.addProperty("liveGameBoard", liveGameBoardSync());
         features.addProperty("chat", chatEnabled);
         payload.add("features", features);
         payload.addProperty("relayCheck", relayCheck);
@@ -1392,37 +1938,41 @@ public class ParentsGuildPlugin extends Plugin
         return payload;
     }
 
-    private void performPluginSync(String endpoint, JsonObject requestPayload, boolean manual)
+    private void performPluginSync(String endpoint, JsonObject requestPayload, boolean manual, long generation)
     {
-        try
-        {
-            final Request request = new Request.Builder()
-                .url(endpoint)
-                .header("Accept", "application/json")
-                .post(RequestBody.create(JSON, gson.toJson(requestPayload)))
-                .build();
-            try (Response response = okHttpClient.newCall(request).execute())
+        final Request request = new Request.Builder()
+            .url(endpoint)
+            .header("Accept", "application/json")
+            .post(RequestBody.create(JSON, gson.toJson(requestPayload)))
+            .build();
+        enqueueWebsiteRequest(request, (code, responseBody) -> {
+            if (generation != gameAccountGeneration) { pluginSyncInFlight.set(false); schedulePluginSyncAfter(1); return; }
+            try
             {
-                final String responseBody = response.body() != null ? response.body().string() : "";
-                if (response.code() == 404 || response.code() == 405)
+                if (code == 404 || code == 405)
                 {
                     pluginSyncMode = PluginSyncMode.LEGACY;
                     startLegacyPolling();
                     requestWomRefresh(true);
                     return;
                 }
-                if (!response.isSuccessful())
+                if (code < 200 || code >= 300)
                 {
-                    if (response.code() == 401 || response.code() == 403)
+                    if (code == 401 || code == 403)
                     {
+                        recordBoardSyncError();
                         pluginSyncFailureCount = 0;
                         schedulePluginSyncAfter(PLUGIN_SYNC_IDLE_SECONDS);
                         return;
                     }
-                    throw new IOException("HTTP " + response.code() + " for plugin sync: " + responseBody);
+                    throw new IllegalStateException("HTTP " + code + " for plugin sync: " + responseBody);
                 }
 
                 final JsonObject payload = parseResponseJson(responseBody);
+                if (payload.entrySet().isEmpty() || (payload.has("ok") && !jsonBoolean(payload, "ok")))
+                {
+                    throw new IllegalStateException("Invalid plugin sync response");
+                }
                 if (jsonInt(payload, "protocolVersion") < PLUGIN_SYNC_PROTOCOL_VERSION)
                 {
                     pluginSyncMode = PluginSyncMode.LEGACY;
@@ -1433,14 +1983,19 @@ public class ParentsGuildPlugin extends Plugin
 
                 pluginSyncMode = PluginSyncMode.UNIFIED;
                 pluginSyncFailureCount = 0;
-                applyUnifiedPluginSyncPayload(payload, cleanText(jsonString(requestPayload, "playerRsn")));
-                final int nextSyncSeconds = Math.max(PLUGIN_SYNC_ACTIVE_SECONDS, Math.min(PLUGIN_SYNC_IDLE_SECONDS, jsonInt(payload, "nextSyncSeconds")));
+                applyUnifiedPluginSyncPayload(payload, jsonString(requestPayload, "playerRsn"), generation);
+                final int nextSyncSeconds = liveGameBoardSync() ? 5
+                    : Math.max(PLUGIN_SYNC_ACTIVE_SECONDS, Math.min(PLUGIN_SYNC_IDLE_SECONDS, jsonInt(payload, "nextSyncSeconds")));
                 schedulePluginSyncAfter(nextSyncSeconds > 0 ? nextSyncSeconds : PLUGIN_SYNC_PANEL_SECONDS);
             }
-        }
-        catch (Exception ex)
-        {
+            finally {
+                pluginSyncInFlight.set(false);
+                if (gameSyncAfterFlight.getAndSet(false)) schedulePluginSyncAfter(1);
+            }
+        }, ex -> {
+            if (generation != gameAccountGeneration) { pluginSyncInFlight.set(false); schedulePluginSyncAfter(1); return; }
             pluginSyncFailureCount++;
+            recordBoardSyncError();
             final long retryMillis = Math.min(
                 PLUGIN_SYNC_RETRY_MAX_MILLIS,
                 TimeUnit.SECONDS.toMillis(15L * (1L << Math.min(4, Math.max(0, pluginSyncFailureCount - 1))))
@@ -1450,30 +2005,62 @@ public class ParentsGuildPlugin extends Plugin
                 log.warn("ParentsGuild unified sync failed", ex);
             }
             schedulePluginSyncAfter(Math.max(1L, TimeUnit.MILLISECONDS.toSeconds(retryMillis)));
-        }
-        finally
-        {
             pluginSyncInFlight.set(false);
-        }
+            if (gameSyncAfterFlight.getAndSet(false)) schedulePluginSyncAfter(1);
+        });
     }
 
-    private void applyUnifiedPluginSyncPayload(JsonObject payload, String playerRsn)
+    private synchronized void applyUnifiedPluginSyncPayload(JsonObject payload, String playerRsn, long generation)
     {
+        if (generation != gameAccountGeneration || !isGameAccount(playerRsn))
+        {
+            return;
+        }
+        if (payload.has("pluginAuthorization") && attendancePairingRequestId.isEmpty()
+            && normalizeName(playerRsn).equals(normalizeName(attendanceSubmitterRsn())))
+        {
+            final JsonObject authorization = jsonObject(payload, "pluginAuthorization");
+            final String pairingId = jsonString(authorization, "requestId");
+            if (pairingId.equals(attendancePairingId()))
+            {
+                final boolean approved = "approved".equals(jsonString(authorization, "status"));
+                verifiedAttendancePairingId = approved ? pairingId : "";
+                attendancePairingStatus = approved ? "Connected" : "Authorization revoked. Reconnect Discord.";
+                if (!approved) unreadPluginNotifications = 0;
+                else if (jsonBoolean(jsonObject(payload, "pluginInbox"), "available"))
+                {
+                    unreadPluginNotifications = Math.max(0, jsonInt(jsonObject(payload, "pluginInbox"), "unreadCount"));
+                }
+            }
+        }
         applyUnifiedPluginSyncSettings(jsonObject(payload, "settings"));
-        applyUnifiedClanPanelPayload(jsonObject(payload, "panel"), playerRsn);
+        if (payload.has("panel"))
+        {
+            applyUnifiedClanPanelPayload(jsonObject(payload, "panel"), playerRsn);
+        }
 
         if (payload.has("bingo") && payload.get("bingo").isJsonObject())
         {
+            final JsonObject board = payload.getAsJsonObject("bingo").deepCopy();
+            for (String key : new String[]{"gameType", "chutesLadders", "overlayTasks"})
+            {
+                if (!board.has(key) && payload.has(key))
+                {
+                    board.add(key, payload.get(key));
+                }
+            }
             final BingoBoardState nextBoardState = parseBingoBoardPayload(
-                payload.getAsJsonObject("bingo"),
+                board,
                 playerRsn,
                 resolveBingoBoardEndpoint()
             );
             applyBingoBoardState(nextBoardState);
+            recordBoardSync(board);
         }
-        else if (bingoMembershipResolved && !isMatchedActiveBingoMember())
+        else if (payload.has("active") && payload.has("matched"))
         {
-            hideBingoBoardState();
+            applyBingoBoardState(parseBingoBoardPayload(payload, playerRsn, resolveBingoBoardEndpoint()));
+            recordBoardSync(payload);
         }
 
         if (payload.has("chat") && payload.get("chat").isJsonObject())
@@ -1534,13 +2121,14 @@ public class ParentsGuildPlugin extends Plugin
         }
         if (!jsonBoolean(payload, "matched"))
         {
+            attendanceRosterNames = Collections.emptyMap();
             womPanelState = WomPanelState.message("Clan panel unavailable.", "This account is not on the active ParentsGuild roster.");
             bingoMembershipResolved = true;
-            hideBingoBoardState();
             return;
         }
 
         applyClanPanelRefreshInterval(payload);
+        updateAttendanceRoster(jsonArray(payload, "attendanceRoster"));
         final ClanProfileState profile = parseClanProfileState(jsonObject(payload, "profile"), playerRsn);
         final BingoPanelState bingo = parseBingoPanelState(jsonObject(payload, "bingo"));
         final WomEventsPayload womEvents = parseWomEventsPayload(jsonObject(payload, "womEvents"));
@@ -1608,6 +2196,10 @@ public class ParentsGuildPlugin extends Plugin
 
     private boolean queueBingoActionBoardPatch(JsonObject response, String playerRsn)
     {
+        if (bingoBoardState.isChutesLadders())
+        {
+            return false; // Only polling selects the current visit; an action response may arrive late.
+        }
         if (response == null || !response.has("board") || !response.get("board").isJsonObject())
         {
             return false;
@@ -1622,8 +2214,12 @@ public class ParentsGuildPlugin extends Plugin
         return true;
     }
 
-    private void applyBingoActionBoardPatch(JsonObject boardPatch, String playerRsn)
+    private synchronized void applyBingoActionBoardPatch(JsonObject boardPatch, String playerRsn)
     {
+        if (!isGameAccount(playerRsn) || bingoBoardState.isChutesLadders())
+        {
+            return;
+        }
         final BingoBoardState nextBoardState = parseBingoBoardPayload(
             boardPatch,
             playerRsn,
@@ -1671,7 +2267,7 @@ public class ParentsGuildPlugin extends Plugin
         final WomPanelState currentState = womPanelState;
         womPanelState = currentState.withLoading(true, "Refreshing WOM events...");
         pushPanelState();
-        final String playerRsn = currentLocalPlayerName();
+        final String playerRsn = cleanText(lastLoggedInRsn);
         womExecutor.execute(() -> refreshWomState(playerRsn, manual, currentState));
     }
 
@@ -1710,14 +2306,6 @@ public class ParentsGuildPlugin extends Plugin
         {
             womPanelState = fetchClanPanelState(playerRsn, previousState);
             bingoMembershipResolved = true;
-            if (isMatchedActiveBingoMember())
-            {
-                requestBingoStatusRefresh(false);
-            }
-            else
-            {
-                hideBingoBoardState();
-            }
             for (CompetitionView competitionView : womPanelState.getCompetitions())
             {
                 maybeWarnCompetitionEndingSoon(competitionView, Instant.now());
@@ -2119,20 +2707,32 @@ public class ParentsGuildPlugin extends Plugin
 
     private void displayDiscordClanChatMessage(String senderName, String rankName, String message)
     {
-        final BufferedImage rankIcon = rankName.isEmpty() ? null : loadRemoteImage(resolveClanRankIconEndpoint(rankName));
-        clientThread.invoke(() -> {
-            rememberInjectedDiscordMessage(senderName, message);
-            rememberInjectedDiscordMessage("[ParentsGuild] " + senderName, message);
-            final String rankTag = registerClanChatRankIcon(rankName, rankIcon);
-            final String discordTag = registerDiscordChatIcon();
-            client.addChatMessage(
-                ChatMessageType.CLAN_MESSAGE,
-                "",
-                rankTag + discordTag + " <col=" + colorHex(config.discordChatTextColor()) + ">" + senderName + ": " + message + "</col>",
-                "ParentsGuild",
-                false
-            );
-        });
+        final ScheduledExecutorService executor = clanChatRelayExecutor;
+        final long generation = gameAccountGeneration;
+        if (executor == null || executor.isShutdown()) return;
+        try {
+            executor.execute(() -> {
+                if (generation != gameAccountGeneration || clanChatRelayExecutor != executor) return;
+                // Unified sync owns the plugin monitor; do not download icons on that path.
+                final BufferedImage rankIcon = rankName.isEmpty() ? null : loadRemoteImage(resolveClanRankIconEndpoint(rankName));
+                clientThread.invoke(() -> {
+                    if (generation != gameAccountGeneration || clanChatRelayExecutor != executor) return;
+                    rememberInjectedDiscordMessage(senderName, message);
+                    rememberInjectedDiscordMessage("[ParentsGuild] " + senderName, message);
+                    final String rankTag = registerClanChatRankIcon(rankName, rankIcon);
+                    final String discordTag = registerDiscordChatIcon();
+                    client.addChatMessage(
+                        ChatMessageType.CLAN_MESSAGE,
+                        "",
+                        rankTag + discordTag + " <col=" + colorHex(config.discordChatTextColor()) + ">" + senderName + ": " + message + "</col>",
+                        "ParentsGuild",
+                        false
+                    );
+                });
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The plugin stopped after the executor was captured.
+        }
     }
 
     private String registerClanChatRankIcon(String rankName, BufferedImage image)
@@ -2289,10 +2889,18 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
+        if (!bingoBoardState.isVisible())
+        {
+            return;
+        }
         bingoBoardOverlayEnabled = true;
         bingoBoardRevision = "";
         bingoBoardCachedPayload = "";
         SwingUtilities.invokeLater(() -> {
+            if (!bingoBoardOverlayEnabled || !bingoBoardState.isVisible())
+            {
+                return;
+            }
             if (bingoBoardPopup == null)
             {
                 bingoBoardPopup = new ParentsGuildBoardPopup(this);
@@ -2349,6 +2957,15 @@ public class ParentsGuildPlugin extends Plugin
 
     void requestBingoBoardRefresh(boolean manual)
     {
+        final String offlinePlayer = womUpdatePlayerRsn();
+        if (manual && isOfflineWomContext(offlinePlayer) && womExecutor != null && !womExecutor.isShutdown())
+        {
+            final String endpoint = resolveBingoBoardEndpoint();
+            if (endpoint.isEmpty() || !bingoStatusRefreshInFlight.compareAndSet(false, true)) return;
+            final long generation = gameAccountGeneration;
+            womExecutor.execute(() -> refreshBingoBoardState(endpoint, offlinePlayer, true, generation));
+            return;
+        }
         if (pluginSyncMode != PluginSyncMode.LEGACY)
         {
             requestPluginSync(manual);
@@ -2359,37 +2976,19 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
-        final boolean shouldRefreshOverlay = config.showBingoOverlay() || config.enableBingoDrops();
-        final boolean shouldRefreshBoard = bingoBoardOverlayEnabled || config.enableBingoMetricTracking();
-        if (!shouldRefreshOverlay && !shouldRefreshBoard)
-        {
-            hideBingoBoardState();
-            return;
-        }
-
-        if (!bingoMembershipResolved || !isMatchedActiveBingoMember())
-        {
-            if (bingoMembershipResolved)
+        clientThread.invoke(() -> {
+            final String endpoint = resolveBingoBoardEndpoint();
+            final String playerRsn = currentLocalPlayerName();
+            final ScheduledExecutorService executor = womExecutor;
+            if (endpoint.isEmpty() || playerRsn.isEmpty() || client.getGameState() != GameState.LOGGED_IN
+                || executor == null || !bingoStatusRefreshInFlight.compareAndSet(false, true))
             {
-                hideBingoBoardState();
+                return;
             }
-            return;
-        }
-
-        final String endpoint = resolveBingoBoardEndpoint() + "?includeBoard=" + (shouldRefreshBoard ? "1" : "0");
-        final String playerRsn = currentLocalPlayerName();
-        if (endpoint.isEmpty() || playerRsn.isEmpty() || client.getGameState() != GameState.LOGGED_IN)
-        {
-            hideBingoBoardState();
-            return;
-        }
-
-        if (!bingoStatusRefreshInFlight.compareAndSet(false, true))
-        {
-            return;
-        }
-
-        womExecutor.execute(() -> refreshBingoBoardState(endpoint, playerRsn, manual));
+            setGameAccount(playerRsn);
+            final long generation = gameAccountGeneration;
+            executor.execute(() -> refreshBingoBoardState(endpoint, playerRsn, manual, generation));
+        });
     }
 
     private boolean isMatchedActiveBingoMember()
@@ -2400,29 +2999,152 @@ public class ParentsGuildPlugin extends Plugin
 
     private void applyBingoBoardState(BingoBoardState nextBoardState)
     {
-        if (nextBoardState == bingoBoardState
-            || (bingoBoardState.isVisible() && !nextBoardState.isVisible() && client.getGameState() == GameState.LOGGED_IN))
+        if (nextBoardState == bingoBoardState)
         {
             return;
         }
+        final BingoBoardCell previousLanding = bingoBoardState.currentLanding();
+        final BingoBoardCell nextLanding = nextBoardState.currentLanding();
         bingoBoardState = nextBoardState;
-        updateBingoBoardPopup();
+        discardObsoleteRaceMetricBatches(nextBoardState);
+        dropTileEligibilityCacheAtMillis = 0L;
+        if (previousLanding != null && (nextLanding == null
+            || !metricProgressKey(previousLanding).equals(metricProgressKey(nextLanding))))
+        {
+            metricLocalGains.remove(metricProgressKey(previousLanding));
+            metricLocalSessionIds.remove(metricProgressKey(previousLanding));
+        }
+        if (!nextBoardState.isVisible() && bingoBoardOverlayEnabled)
+        {
+            closeBingoBoardPopup();
+        }
+        else
+        {
+            updateBingoBoardPopup();
+        }
     }
 
-    private void hideBingoBoardState()
+    private synchronized void discardObsoleteRaceMetricBatches(BingoBoardState state)
     {
-        if (bingoBoardState.isVisible() && client.getGameState() == GameState.LOGGED_IN)
+        // A hidden/loading board is not evidence that the player's visit has ended.
+        if (!state.isVisible() || gameAccount.isEmpty()) return;
+        final BingoBoardCell current = state.currentLanding();
+        boolean changed = false;
+        for (PendingXpMetricBatch batch : new ArrayList<>(pendingXpMetricBatches.values()))
         {
+            if (cleanText(batch.visitId).isEmpty() || !sameNormalizedName(batch.playerRsn, gameAccount)) continue;
+            if (state.isChutesLadders() && current != null && !current.isCompleted()
+                && current.getTileId().equals(batch.tileId) && current.getVisitId().equals(batch.visitId)) continue;
+            if (!pendingXpMetricBatches.remove(batch.eventId, batch)) continue;
+            pendingXpBatchByMetric.remove(batch.metricBatchKey, batch.eventId);
+            final String key = batch.tileId + "|" + batch.visitId;
+            metricLocalGains.remove(key);
+            metricLocalSessionIds.remove(key);
+            changed = true;
+        }
+        if (changed) schedulePendingXpMetricPersistence();
+    }
+
+    private boolean isGameAccount(String playerRsn)
+    {
+        return !gameAccount.isEmpty() && gameAccount.equals(normalizeName(playerRsn));
+    }
+
+    private boolean canSubmitToTile(BingoBoardCell cell, String playerRsn)
+    {
+        return cell != null && cell.isActionable() && !cell.isCompleted() && gameActionsAvailable() && isGameAccount(playerRsn)
+            && (cell.isChutesLadders() ? isCurrentVisit(cell.getTileId(), cell.getVisitId())
+                : bingoBoardState.isVisible() && !bingoBoardState.isChutesLadders());
+    }
+
+    private boolean canSubmitProofToTile(BingoBoardCell cell, String playerRsn)
+    {
+        return canSubmitToTile(cell, playerRsn)
+            || (isGameAccount(playerRsn) && bingoBoardState.allowsAdditionalProof(cell));
+    }
+
+    private boolean isCurrentVisit(String tileId, String visitId)
+    {
+        final BingoBoardCell current = bingoBoardState.currentLanding();
+        return current != null && !current.isCompleted()
+            && current.getTileId().equals(tileId) && current.getVisitId().equals(visitId);
+    }
+
+    private static String metricProgressKey(BingoBoardCell cell)
+    {
+        return cell.isChutesLadders() ? cell.getTileId() + "|" + cell.getVisitId() : cell.getTileId();
+    }
+
+    private static void addVisitId(JsonObject payload, BingoBoardCell cell)
+    {
+        if (cell.isChutesLadders())
+        {
+            payload.addProperty("visitId", cell.getVisitId());
+        }
+    }
+
+    private synchronized void setGameAccount(String playerRsn)
+    {
+        setGameAccount(playerRsn, false);
+    }
+
+    private synchronized void retainBoardForLogout()
+    {
+        if (gameAccount.isEmpty() && !offlineWomPlayerRsn.isEmpty()) return;
+        final String player = cleanText(lastLoggedInRsn);
+        final String pairing = isAttendancePairingConfigured(player) ? attendancePairingId() : "";
+        final boolean retained = bingoBoardState.isVisible() && isGameAccount(player);
+        setGameAccount("", retained);
+        offlineWomPlayerRsn = retained ? player : "";
+        offlineWomPairingId = retained ? pairing : "";
+        if (retained) bingoBoardState = bingoBoardState.withMetricBaselineWarning(loggedOutBaselineWarning(bingoBoardState.getMetricBaselineWarning()));
+    }
+
+    private synchronized void setGameAccount(String playerRsn, boolean retainBoard)
+    {
+        lastLoggedInRsn = cleanText(playerRsn);
+        final String normalized = normalizeName(playerRsn);
+        final boolean retainSameAccount = !normalized.isEmpty() && sameNormalizedName(playerRsn, offlineWomPlayerRsn);
+        final boolean hadOfflineContext = !offlineWomPlayerRsn.isEmpty();
+        offlineWomPlayerRsn = "";
+        offlineWomPairingId = "";
+        if (gameAccount.equals(normalized))
+        {
+            if (hadOfflineContext && normalized.isEmpty() && !retainBoard) applyBingoBoardState(BingoBoardState.hidden());
             return;
         }
-        bingoBoardState = BingoBoardState.hidden();
+        gameAccount = normalized;
+        gameAccountGeneration++;
+        womBoardUpdateInFlight.set(false);
+        gameSyncAfterFlight.set(false);
+        pendingProof = null;
+        proofReceipt = "";
+        uiFeedback = "";
+        uiFeedbackVersion++;
+        proofRetrySafe = false;
+        if (!retainBoard && !retainSameAccount)
+        {
+            lastBoardSyncMillis = 0;
+            boardSyncError = false;
+        }
+        cancelPendingAttendancePairing();
+        metricLocalGains.clear();
+        metricLocalSessionIds.clear();
+        completedDropItemDenyCache.clear();
+        dropTileEligibilityCacheAtMillis = 0L;
         bingoBoardCachedPayload = "";
         // A hidden board cannot safely accept an "unchanged" response because it
         // no longer has the grid that response intentionally omits.
         bingoBoardRevision = "";
         bingoNotificationRevision = "";
         bingoOverlayState = BingoOverlayState.hidden();
-        updateBingoBoardPopup();
+        if (retainSameAccount)
+        {
+            bingoBoardState = bingoBoardState.withMetricBaselineWarning(bingoBoardState.getMetricBaselineWarning()
+                .replace("You are logged out. Click Update WOM, then log back in.", "Log out, click Update WOM, then log back in."));
+        }
+        if (!retainBoard && !retainSameAccount) applyBingoBoardState(BingoBoardState.hidden());
+        pushPanelState();
     }
 
     // Side-panel actions
@@ -2430,6 +3152,146 @@ public class ParentsGuildPlugin extends Plugin
     void openWebsiteBingoBoard()
     {
         openConfiguredWebsitePath("/bingo.php", "website bingo board");
+    }
+
+    boolean canUseConnectedWebsite()
+    {
+        return isAttendancePairingConfigured() && !resolveEndpointBase(config.websiteBaseUrl()).isEmpty();
+    }
+
+    int unreadPluginNotifications()
+    {
+        return canUseConnectedWebsite() ? unreadPluginNotifications : 0;
+    }
+
+    String connectedWebsiteAccountKey()
+    {
+        return canUseConnectedWebsite() ? gameAccountGeneration + ":" + attendancePairingId() : "";
+    }
+
+    void openPluginNotification(ParentsGuildInboxState.Item item)
+    {
+        if (item == null) return;
+        final String target = cleanText(item.getTarget());
+        if (target.matches("/(?:bingo|events|event|calendar|member-portal|member-profile)\\.php(?:\\?[A-Za-z0-9_=&%.-]+)?"))
+        {
+            openConnectedWebsitePath(target);
+        }
+    }
+
+    private void openConnectedWebsitePath(String target)
+    {
+        final String base = resolveEndpointBase(config.websiteBaseUrl());
+        final String normalPath = cleanWebsitePath(target);
+        if (base.isEmpty() || normalPath.isEmpty()) return;
+        final Runnable openNormally = () -> openFixedUrl(base + normalPath, "website");
+        if (!connectedWebsiteOpening.compareAndSet(false, true)) return;
+        final JsonObject extra = new JsonObject();
+        extra.addProperty("target", target);
+        requestPluginAccount("browserLink", extra, result -> {
+            connectedWebsiteOpening.set(false);
+            final String path = jsonString(result, "path");
+            if (path.matches("/auth/plugin\\.php#code=[a-f0-9]{64}"))
+            {
+                // Only the short-lived handoff enters the browser, never the pairing secret.
+                try { LinkBrowser.browse(base + path + "&next=" + urlEncode(normalPath)); }
+                catch (IllegalArgumentException error) { openNormally.run(); }
+            }
+            else openNormally.run();
+        }, error -> {
+            connectedWebsiteOpening.set(false);
+            openNormally.run();
+        });
+    }
+
+    void loadPluginInbox(Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
+    {
+        requestPluginAccount("inbox", new JsonObject(), result -> {
+            final ParentsGuildInboxState state = parsePluginInbox(jsonObject(result, "inbox"));
+            unreadPluginNotifications = state.getUnreadCount();
+            pushPanelState();
+            onSuccess.accept(state);
+        }, onFailure);
+    }
+
+    void markPluginInboxRead(long throughId, Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
+    {
+        final JsonObject extra = new JsonObject();
+        extra.addProperty("throughId", Math.max(0L, throughId));
+        requestPluginAccount("markRead", extra, result -> {
+            final ParentsGuildInboxState state = parsePluginInbox(jsonObject(result, "inbox"));
+            unreadPluginNotifications = state.getUnreadCount();
+            pushPanelState();
+            onSuccess.accept(state);
+        }, onFailure);
+    }
+
+    static ParentsGuildInboxState parsePluginInbox(JsonObject inbox)
+    {
+        final List<ParentsGuildInboxState.Item> items = new ArrayList<>();
+        if (inbox.has("items") && inbox.get("items").isJsonArray())
+        {
+            for (JsonElement value : inbox.getAsJsonArray("items"))
+            {
+                if (!value.isJsonObject() || items.size() >= 50) continue;
+                final JsonObject item = value.getAsJsonObject();
+                items.add(new ParentsGuildInboxState.Item(jsonString(item, "id"), jsonString(item, "title"),
+                    jsonString(item, "message"), jsonString(item, "target"), jsonString(item, "createdAt"), jsonBoolean(item, "read")));
+            }
+        }
+        return new ParentsGuildInboxState(Math.max(0, jsonInt(inbox, "unreadCount")),
+            Math.max(0L, jsonLong(inbox, "throughId")), items);
+    }
+
+    private void requestPluginAccount(String action, JsonObject extra, Consumer<JsonObject> onSuccess, Consumer<String> onFailure)
+    {
+        clientThread.invoke(() -> {
+            final String rsn = currentLocalPlayerName();
+            final String base = resolveEndpointBase(config.websiteBaseUrl());
+            if (!isAttendancePairingConfigured(rsn) || base.isEmpty() || womExecutor == null || womExecutor.isShutdown())
+            {
+                SwingUtilities.invokeLater(() -> onFailure.accept("Log in and connect Discord from Profile first."));
+                return;
+            }
+            final long generation = gameAccountGeneration;
+            final String pairingId = attendancePairingId();
+            final JsonObject request = extra.deepCopy();
+            request.addProperty("action", action);
+            request.addProperty("playerRsn", rsn);
+            request.addProperty("pairingId", pairingId);
+            request.addProperty("pairingSecret", attendancePairingSecret());
+            try
+            {
+                womExecutor.execute(() -> postJsonObjectAsync(base + "/api/integrations/plugin-account.php", request,
+                response -> SwingUtilities.invokeLater(() -> {
+                    if (!isCurrentPluginAccount(generation, rsn, pairingId, base))
+                    {
+                        onFailure.accept("Your account changed. Open this action again from Profile.");
+                        return;
+                    }
+                    onSuccess.accept(response);
+                }), error -> SwingUtilities.invokeLater(() -> {
+                    onFailure.accept(isCurrentPluginAccount(generation, rsn, pairingId, base)
+                        ? firstNonBlank(error.getMessage(), "Unable to contact the website. Try again.")
+                        : "Your account changed. Open this action again from Profile.");
+                })));
+            }
+            catch (RejectedExecutionException error)
+            {
+                SwingUtilities.invokeLater(() -> onFailure.accept("The plugin is stopping. Try again after it restarts."));
+            }
+        });
+    }
+
+    private boolean isCurrentPluginAccount(long generation, String rsn, String pairingId, String base)
+    {
+        return generation == gameAccountGeneration && isGameAccount(rsn) && pairingId.equals(attendancePairingId())
+            && canUseConnectedWebsite() && base.equals(resolveEndpointBase(config.websiteBaseUrl()));
+    }
+
+    void openWebsiteHostEventRequest()
+    {
+        openConfiguredWebsitePath("/events.php?hostEvent=1", "event host request");
     }
 
     void openWebsiteHome()
@@ -2481,7 +3343,8 @@ public class ParentsGuildPlugin extends Plugin
             notifier.notify("ParentsGuild: set the website base URL before opening " + cleanText(label) + ".");
             return;
         }
-        openFixedUrl(base + cleanedPath, label);
+        if (canUseConnectedWebsite()) openConnectedWebsitePath(cleanedPath);
+        else openFixedUrl(base + cleanedPath, label);
     }
 
     private void openFixedUrl(String url, String label)
@@ -2548,33 +3411,29 @@ public class ParentsGuildPlugin extends Plugin
         // The status scheduler also refreshes the board when the board is enabled.
     }
 
-    private void refreshBingoBoardState(String endpoint, String playerRsn, boolean manual)
+    private void refreshBingoBoardState(String endpoint, String playerRsn, boolean manual, long generation)
     {
         try
         {
-            final BingoOverlayState previousOverlayState = bingoOverlayState;
-            final BingoBoardState nextBoardState = fetchBingoBoardState(endpoint, playerRsn);
-            if (nextBoardState == bingoBoardState && bingoOverlayState.equals(previousOverlayState))
+            final JsonObject payload = fetchBingoBoardPayload(endpoint, playerRsn);
+            synchronized (this)
             {
-                return;
+                if (isBoardReadContextCurrent(playerRsn, generation))
+                {
+                    applyBingoBoardState(parseBingoBoardPayload(payload, playerRsn, endpoint));
+                    if (payload.has("ok") && !jsonBoolean(payload, "ok")) recordBoardSyncError();
+                    else recordBoardSync(payload);
+                    pushPanelState();
+                }
             }
-
-            applyBingoBoardState(nextBoardState);
-            pushPanelState();
         }
         catch (Exception ex)
         {
-            if (!bingoBoardState.isVisible())
-            {
-                bingoBoardState = BingoBoardState.hidden();
-                bingoBoardCachedPayload = "";
-                updateBingoBoardPopup();
-            }
-            pushPanelState();
             if (config.debug() || manual)
             {
                 log.warn("Failed to refresh bingo board overlay state", ex);
             }
+            if (generation == gameAccountGeneration) recordBoardSyncError();
         }
         finally
         {
@@ -2662,7 +3521,7 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
-        if (storageInterfaceOpen && !npcRewardWindowActive)
+        if (storageInterfaceOpen)
         {
             debugLog("Skipping inventory gains from storage withdrawal");
             inventorySnapshot.clear();
@@ -2682,7 +3541,7 @@ public class ParentsGuildPlugin extends Plugin
         for (Map.Entry<Integer, Integer> entry : currentItems.entrySet())
         {
             final int gainedQuantity = entry.getValue() - inventorySnapshot.getOrDefault(entry.getKey(), 0);
-            if (gainedQuantity > 0 && (npcRewardWindowActive || (isUntradeableItem(entry.getKey()) && !isPendingStorageWithdrawal(entry.getKey()))))
+            if (gainedQuantity > 0 && isUntradeableItem(entry.getKey()) && !isPendingStorageWithdrawal(entry.getKey()))
             {
                 gainedItems.add(new ItemStack(entry.getKey(), gainedQuantity));
             }
@@ -2838,6 +3697,461 @@ public class ParentsGuildPlugin extends Plugin
         SwingUtilities.invokeLater(() -> panel.updateState(state));
     }
 
+    void startAttendanceTracking()
+    {
+        synchronized (attendanceLock)
+        {
+            if (attendanceSession.isActive() || !attendanceSession.getMembersByRsn().isEmpty()) return;
+            attendanceSession = new AttendanceSessionState(true, Instant.now(), Collections.emptyMap());
+            attendanceCaptureTick = 0L;
+        }
+        clientThread.invoke(this::captureVisibleAttendanceMembers);
+        pushAttendanceState();
+    }
+
+    void resumeAttendanceTracking()
+    {
+        synchronized (attendanceLock)
+        {
+            if (attendanceSession.isActive() || attendanceSession.getMembersByRsn().isEmpty()) return;
+            attendanceSession = new AttendanceSessionState(true, attendanceSession.getStartedAt(), attendanceSession.getMembersByRsn());
+            attendanceCaptureTick = 0L;
+        }
+        clientThread.invoke(this::captureVisibleAttendanceMembers);
+        pushAttendanceState();
+    }
+
+    void startNewAttendanceTracking(Instant expectedSessionStart)
+    {
+        synchronized (attendanceLock)
+        {
+            if (attendanceSession.isActive() || !Objects.equals(expectedSessionStart, attendanceSession.getStartedAt())) return;
+            attendanceSession = new AttendanceSessionState(true, Instant.now(), Collections.emptyMap());
+            attendanceCaptureTick = 0L;
+        }
+        clientThread.invoke(this::captureVisibleAttendanceMembers);
+        pushAttendanceState();
+    }
+
+    void stopAttendanceTracking()
+    {
+        synchronized (attendanceLock)
+        {
+            attendanceSession = new AttendanceSessionState(
+                false,
+                attendanceSession.getStartedAt(),
+                attendanceSession.getMembersByRsn()
+            );
+        }
+        pushAttendanceState();
+    }
+
+    void stopAttendanceTracking(Instant submittedSessionStart)
+    {
+        synchronized (attendanceLock)
+        {
+            if (!Objects.equals(attendanceSession.getStartedAt(), submittedSessionStart)) return;
+            attendanceSession = new AttendanceSessionState(false, attendanceSession.getStartedAt(), attendanceSession.getMembersByRsn());
+        }
+        pushAttendanceState();
+    }
+
+    AttendanceSessionState attendanceSessionState()
+    {
+        return attendanceSession;
+    }
+
+    String attendanceSubmitterRsn()
+    {
+        return cleanText(lastLoggedInRsn);
+    }
+
+    String attendancePairingStatus()
+    {
+        return isAttendancePairingConfigured(attendanceSubmitterRsn()) ? "Connected"
+            : "Connected".equals(attendancePairingStatus) ? "Not connected"
+            : firstNonBlank(attendancePairingStatus, "Not connected");
+    }
+
+    boolean isAttendancePairingConfigured()
+    {
+        return isAttendancePairingConfigured(attendanceSubmitterRsn());
+    }
+
+    boolean canConnectAttendanceDiscord()
+    {
+        return !attendanceSubmitterRsn().isEmpty() && !attendancePairingChecking;
+    }
+
+    void startAttendanceDiscordPairing()
+    {
+        final String endpoint = resolvePluginPairingEndpoint();
+        if (endpoint.isEmpty() || womExecutor == null)
+        {
+            attendancePairingStatus = "Set a valid website base URL first.";
+            pushPanelState();
+            return;
+        }
+        clientThread.invoke(() -> {
+            final String playerRsn = currentLocalPlayerName();
+            if (playerRsn.isEmpty())
+            {
+                attendancePairingStatus = "Log in before connecting Discord.";
+                pushPanelState();
+                return;
+            }
+            lastLoggedInRsn = playerRsn;
+            cancelPendingAttendancePairing();
+            final long generation = gameAccountGeneration;
+            final long attempt = attendancePairingAttempt;
+            verifiedAttendancePairingId = "";
+            attendancePairingStatus = "Sending Discord approval request...";
+            pushPanelState();
+            womExecutor.execute(() -> beginAttendanceDiscordPairing(endpoint, playerRsn, generation, attempt));
+        });
+    }
+
+    void loadAttendanceSubmitterRsn(Consumer<String> callback)
+    {
+        clientThread.invoke(() -> {
+            final String playerRsn = currentLocalPlayerName();
+            if (!playerRsn.isEmpty())
+            {
+                lastLoggedInRsn = playerRsn;
+            }
+            SwingUtilities.invokeLater(() -> callback.accept(cleanText(lastLoggedInRsn)));
+        });
+    }
+
+    void submitAttendanceRequest(AttendanceSubmission submission, Consumer<String> onSuccess, Consumer<String> onFailure)
+    {
+        final String endpoint = resolveAttendanceSubmissionEndpoint();
+        if (endpoint.isEmpty() || womExecutor == null)
+        {
+            onFailure.accept("Set a valid website base URL before submitting attendance.");
+            return;
+        }
+
+        clientThread.invoke(() -> {
+            final String submitterRsn = currentLocalPlayerName();
+            if (submitterRsn.isEmpty())
+            {
+                onFailure.accept("Log in before submitting attendance.");
+                return;
+            }
+            if (!isAttendancePairingConfigured(submitterRsn))
+            {
+                onFailure.accept("Connect Discord from Profile before submitting.");
+                return;
+            }
+
+            final JsonObject payload = new JsonObject();
+            payload.addProperty("submitterRsn", submitterRsn);
+            payload.addProperty("pairingId", attendancePairingId());
+            payload.addProperty("pairingSecret", attendancePairingSecret());
+            payload.addProperty("eventName", submission.getEventName());
+            payload.addProperty("eventType", submission.getEventType());
+            payload.addProperty("hostedBy", submission.getHostedBy());
+            payload.addProperty("attendancePaste", submission.getAttendancePaste());
+            womExecutor.execute(() -> submitAttendanceRequest(endpoint, payload, onSuccess, onFailure));
+        });
+    }
+
+    private synchronized void cancelPendingAttendancePairing()
+    {
+        attendancePairingAttempt++;
+        attendancePairingPollInFlight.set(false);
+        attendancePairingChecking = false;
+        if (attendancePairingPollTask != null)
+        {
+            attendancePairingPollTask.cancel(false);
+            attendancePairingPollTask = null;
+        }
+        attendancePairingRequestId = "";
+        attendancePairingSecret = "";
+    }
+
+    private boolean isCurrentAttendancePairingAttempt(String playerRsn, long generation, long attempt)
+    {
+        return generation == gameAccountGeneration && attempt == attendancePairingAttempt && isGameAccount(playerRsn);
+    }
+
+    private void beginAttendanceDiscordPairing(String endpoint, String playerRsn, long generation, long attempt)
+    {
+        final JsonObject payload = new JsonObject();
+        payload.addProperty("action", "start");
+        payload.addProperty("playerRsn", playerRsn);
+        postJsonObjectAsync(endpoint, payload, result -> {
+            final JsonObject pairing = jsonObject(result, "pairing");
+            final String requestId = cleanText(jsonString(pairing, "requestId"));
+            final String secret = cleanText(jsonString(pairing, "pairingSecret"));
+            if (requestId.isEmpty() || secret.isEmpty())
+            {
+                throw new IllegalStateException("The website did not create a pairing request.");
+            }
+            synchronized (this)
+            {
+                if (!isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)) return;
+                attendancePairingRequestId = requestId;
+                attendancePairingSecret = secret;
+                attendancePairingStatus = "Check your Discord DMs. If they are disabled, check the clan bot channel for your approval request.";
+                scheduleAttendancePairingPoll(endpoint, playerRsn, generation, attempt, requestId, secret);
+            }
+            pushPanelState();
+        }, ex -> {
+            synchronized (this)
+            {
+                if (!isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)) return;
+                attendancePairingStatus = firstNonBlank(ex.getMessage(), "Unable to start Discord pairing.");
+            }
+            pushPanelState();
+        });
+    }
+
+    private void scheduleAttendancePairingPoll(String endpoint, String playerRsn, long generation, long attempt, String requestId, String secret)
+    {
+        if (womExecutor == null || womExecutor.isShutdown()) return;
+        if (attendancePairingPollTask != null)
+        {
+            attendancePairingPollTask.cancel(false);
+        }
+        attendancePairingPollTask = womExecutor.scheduleWithFixedDelay(
+            () -> pollAttendanceDiscordPairing(endpoint, playerRsn, generation, attempt, requestId, secret), 2, 3, TimeUnit.SECONDS
+        );
+    }
+
+    private void pollAttendanceDiscordPairing(String endpoint, String playerRsn, long generation, long attempt, String requestId, String secret)
+    {
+        if (!isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)
+            || !attendancePairingPollInFlight.compareAndSet(false, true)) return;
+        final JsonObject payload = new JsonObject();
+        payload.addProperty("action", "status");
+        payload.addProperty("requestId", requestId);
+        payload.addProperty("pairingSecret", secret);
+        postJsonObjectAsync(endpoint, payload, result -> {
+            if (isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)) attendancePairingPollInFlight.set(false);
+            final String status = cleanText(jsonString(jsonObject(result, "pairing"), "status"));
+            synchronized (this)
+            {
+                if (!isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)) return;
+                if ("approved".equals(status))
+                {
+                    configManager.setConfiguration("parentsguild", "attendancePairingRsn", playerRsn);
+                    configManager.setConfiguration("parentsguild", "attendancePairingId", requestId);
+                    configManager.setConfiguration("parentsguild", "attendancePairingSecret", secret);
+                    verifiedAttendancePairingId = requestId;
+                    attendancePairingStatus = "Connected";
+                    cancelPendingAttendancePairing();
+                }
+                else if ("denied".equals(status) || "expired".equals(status) || "revoked".equals(status))
+                {
+                    attendancePairingStatus = "revoked".equals(status) ? "Authorization revoked. Reconnect Discord."
+                        : "denied".equals(status) ? "Discord pairing was denied." : "Discord pairing expired. Try again.";
+                    cancelPendingAttendancePairing();
+                }
+            }
+            pushPanelState();
+        }, ex -> {
+            if (isCurrentAttendancePairingAttempt(playerRsn, generation, attempt)) attendancePairingPollInFlight.set(false);
+            // Keep polling after a transient network failure while the approval is still valid.
+        });
+    }
+
+    private boolean isAttendancePairingConfigured(String playerRsn)
+    {
+        return !playerRsn.isEmpty()
+            && !verifiedAttendancePairingId.isEmpty()
+            && verifiedAttendancePairingId.equals(attendancePairingId())
+            && normalizeName(playerRsn).equals(normalizeName(configManager.getConfiguration("parentsguild", "attendancePairingRsn")))
+            && !attendancePairingId().isEmpty()
+            && !attendancePairingSecret().isEmpty();
+    }
+
+    private void verifySavedAttendancePairing()
+    {
+        final String endpoint = resolvePluginPairingEndpoint();
+        final String pairingId = attendancePairingId();
+        final String secret = attendancePairingSecret();
+        if (womExecutor == null || endpoint.isEmpty() || pairingId.isEmpty() || secret.isEmpty())
+        {
+            return;
+        }
+        attendancePairingStatus = "Checking saved connection...";
+        attendancePairingChecking = true;
+        final long generation = gameAccountGeneration;
+        final long attempt = attendancePairingAttempt;
+        final JsonObject payload = new JsonObject();
+        payload.addProperty("action", "status");
+        payload.addProperty("requestId", pairingId);
+        payload.addProperty("pairingSecret", secret);
+        postJsonObjectAsync(endpoint, payload, result -> {
+            if (generation != gameAccountGeneration || attempt != attendancePairingAttempt) return;
+            final String status = jsonString(jsonObject(result, "pairing"), "status");
+            if (pairingId.equals(attendancePairingId()) && attendancePairingRequestId.isEmpty())
+            {
+                verifiedAttendancePairingId = "approved".equals(status) ? pairingId : "";
+                attendancePairingStatus = "approved".equals(status) ? "Connected" : "Not connected";
+            }
+            attendancePairingChecking = false;
+            pushPanelState();
+        }, ex -> {
+            if (generation != gameAccountGeneration || attempt != attendancePairingAttempt) return;
+            attendancePairingStatus = "Could not verify saved connection. Try again.";
+            attendancePairingChecking = false;
+            pushPanelState();
+        });
+    }
+
+    private String attendancePairingId()
+    {
+        return cleanText(configManager.getConfiguration("parentsguild", "attendancePairingId"));
+    }
+
+    private String attendancePairingSecret()
+    {
+        return cleanText(configManager.getConfiguration("parentsguild", "attendancePairingSecret"));
+    }
+
+    void setBingoTileWorking(BingoBoardCell cell, boolean working, Runnable onFinished)
+    {
+        clientThread.invoke(() -> {
+            final String playerRsn = currentLocalPlayerName();
+            if (!canSubmitToTile(cell, playerRsn))
+            {
+                SwingUtilities.invokeLater(onFinished);
+                return;
+            }
+            final String base = resolveEndpointBase(config.websiteBaseUrl());
+            if (base.isEmpty() || womExecutor == null || !isAttendancePairingConfigured(playerRsn))
+            {
+                SwingUtilities.invokeLater(() -> {
+                    JOptionPane.showMessageDialog(dialogParent(), ParentsGuildUi.dialogMessage("Connect Discord from Profile before marking a tile."), "Tile activity", JOptionPane.INFORMATION_MESSAGE);
+                    onFinished.run();
+                });
+                return;
+            }
+            final JsonObject payload = new JsonObject();
+            payload.addProperty("tileId", cell.getTileId());
+            addVisitId(payload, cell);
+            payload.addProperty("working", working);
+            payload.addProperty("playerRsn", playerRsn);
+            payload.addProperty("pairingId", attendancePairingId());
+            payload.addProperty("pairingSecret", attendancePairingSecret());
+            womExecutor.execute(() -> {
+                try
+                {
+                    if (!canSubmitToTile(cell, playerRsn))
+                    {
+                        SwingUtilities.invokeLater(onFinished);
+                        return;
+                    }
+                    postJsonObjectAsync(base + "/api/integrations/bingo-working.php", payload, response -> {
+                        if (!queueBingoActionBoardPatch(response, playerRsn))
+                        {
+                            requestBingoBoardRefresh(true);
+                        }
+                        SwingUtilities.invokeLater(onFinished);
+                    }, error -> {
+                        SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(dialogParent(),
+                            ParentsGuildUi.dialogMessage(firstNonBlank(error.getMessage(), "Could not update tile activity.")), "Tile activity", JOptionPane.ERROR_MESSAGE));
+                        SwingUtilities.invokeLater(onFinished);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(dialogParent(),
+                        ParentsGuildUi.dialogMessage(firstNonBlank(ex.getMessage(), "Could not update tile activity.")), "Tile activity", JOptionPane.ERROR_MESSAGE));
+                    SwingUtilities.invokeLater(onFinished);
+                }
+            });
+        });
+    }
+
+    private void captureVisibleAttendanceMembers()
+    {
+        if (!attendanceSession.isActive() || attendanceRosterNames.isEmpty())
+        {
+            return;
+        }
+
+        final Instant now = Instant.now();
+        final Map<String, AttendanceMemberState> captured = new LinkedHashMap<>();
+        synchronized (attendanceLock)
+        {
+            final List<Player> visiblePlayers = new ArrayList<>(client.getPlayers());
+            final Player localPlayer = client.getLocalPlayer();
+            if (localPlayer != null && !visiblePlayers.contains(localPlayer))
+            {
+                visiblePlayers.add(localPlayer);
+            }
+            for (Player player : visiblePlayers)
+            {
+                if (player == null)
+                {
+                    continue;
+                }
+                final String normalized = normalizeName(player.getName());
+                final String rosterRsn = attendanceRosterNames.get(normalized);
+                if (rosterRsn == null || rosterRsn.isEmpty())
+                {
+                    continue;
+                }
+                final AttendanceMemberState existing = attendanceSession.getMembersByRsn().get(normalized);
+                captured.put(normalized, new AttendanceMemberState(
+                    rosterRsn,
+                    existing == null ? now : existing.getFirstSeenAt(),
+                    now
+                ));
+            }
+            if (captured.isEmpty())
+            {
+                return;
+            }
+
+            final Map<String, AttendanceMemberState> nextMembers = new LinkedHashMap<>(attendanceSession.getMembersByRsn());
+            nextMembers.putAll(captured);
+            attendanceSession = new AttendanceSessionState(
+                true,
+                attendanceSession.getStartedAt(),
+                Collections.unmodifiableMap(nextMembers)
+            );
+        }
+        pushAttendanceState();
+    }
+
+    private void pushAttendanceState()
+    {
+        final ParentsGuildPanel panel = womPanel;
+        if (panel != null)
+        {
+            SwingUtilities.invokeLater(panel::updateAttendanceState);
+        }
+    }
+
+    private void submitAttendanceRequest(String endpoint, JsonObject payload, Consumer<String> onSuccess, Consumer<String> onFailure)
+    {
+        final Request request = new Request.Builder()
+            .url(endpoint)
+            .header("Accept", "application/json")
+            .post(RequestBody.create(JSON, gson.toJson(payload)))
+            .build();
+        enqueueWebsiteRequest(request, (code, body) -> {
+            if (code < 200 || code >= 300)
+            {
+                final JsonObject error = parseResponseJson(body);
+                throw new IllegalStateException(firstNonBlank(jsonString(error, "error"), "HTTP " + code));
+            }
+            final JsonObject result = parseResponseJson(body);
+            final JsonObject submission = jsonObject(result, "request");
+            final int attendeeCount = Math.max(0, jsonInt(submission, "attendeeCount"));
+            SwingUtilities.invokeLater(() -> onSuccess.accept(
+                attendeeCount + " attendee" + (attendeeCount == 1 ? " was" : "s were") + " submitted for admin approval."
+            ));
+        }, ex -> {
+            SwingUtilities.invokeLater(() -> onFailure.accept(firstNonBlank(ex.getMessage(), "Attendance submission failed.")));
+        });
+    }
+
     private void handleLoot(String sourceName, Collection<ItemStack> items)
     {
         final boolean bingoDropsEnabled = config.enableBingoDrops();
@@ -2921,13 +4235,33 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
+        final BingoBoardState boardAtDrop = bingoBoardState;
+        final BingoBoardCell landingAtDrop = boardAtDrop.currentLanding();
         womExecutor.execute(() -> {
-            final List<PendingDrop> bingoDrops = bingoDropsEnabled
-                ? filterDropsForIncompleteBingoTiles(playerRsn, drops)
-                : new ArrayList<>();
+            final List<PendingDrop> bingoDrops = new ArrayList<>();
+            if (bingoDropsEnabled && boardAtDrop.isVisible() && isGameAccount(playerRsn))
+            {
+                if (boardAtDrop.isChutesLadders())
+                {
+                    if (canSubmitToTile(landingAtDrop, playerRsn))
+                    {
+                        for (PendingDrop drop : drops)
+                        {
+                            if (landingAtDrop.acceptsDrop(drop.getItemId()))
+                            {
+                                bingoDrops.add(drop);
+                            }
+                        }
+                    }
+                }
+                else if (!bingoBoardState.isChutesLadders())
+                {
+                    bingoDrops.addAll(filterDropsForIncompleteBingoTiles(playerRsn, drops));
+                }
+            }
             if (!bingoDrops.isEmpty())
             {
-                submitEligibleDropScreenshots(bingoEndpoint, playerRsn, cleanedSourceName, bingoDrops);
+                submitEligibleDropScreenshots(bingoEndpoint, playerRsn, cleanedSourceName, bingoDrops, landingAtDrop);
             }
             if (lifetimeLootEnabled)
             {
@@ -2958,7 +4292,8 @@ public class ParentsGuildPlugin extends Plugin
         return new DropLocation(client.getWorld(), location.getX(), location.getY(), location.getPlane());
     }
 
-    private void submitEligibleDropScreenshots(String dropEndpoint, String playerRsn, String sourceName, List<PendingDrop> drops)
+    private void submitEligibleDropScreenshots(String dropEndpoint, String playerRsn, String sourceName, List<PendingDrop> drops,
+        BingoBoardCell landing)
     {
         if (drops.isEmpty())
         {
@@ -2978,7 +4313,7 @@ public class ParentsGuildPlugin extends Plugin
                 final byte[] screenshotBytes = toPngBytes(image);
                 for (PendingDrop drop : drops)
                 {
-                    submitDrop(dropEndpoint, playerRsn, sourceName, drop, screenshotBytes);
+                    submitDrop(dropEndpoint, playerRsn, sourceName, drop, screenshotBytes, landing);
                 }
             }
             catch (IOException ex)
@@ -3081,7 +4416,7 @@ public class ParentsGuildPlugin extends Plugin
             }
 
             final JsonObject payload = parseResponseJson(responseBody);
-            if (!jsonBoolean(payload, "active") || !jsonBoolean(payload, "matched"))
+            if (!jsonBoolean(payload, "active") || !jsonBoolean(payload, "matched") || "chutes_ladders".equals(gameType(payload)))
             {
                 return new HashSet<>();
             }
@@ -3228,9 +4563,15 @@ public class ParentsGuildPlugin extends Plugin
         completedDropItemDenyCache.entrySet().removeIf((entry) -> entry.getValue() < cutoff);
     }
 
-    private void submitDrop(String endpoint, String playerRsn, String sourceName, PendingDrop drop, byte[] screenshotBytes)
+    private void submitDrop(String endpoint, String playerRsn, String sourceName, PendingDrop drop, byte[] screenshotBytes,
+        BingoBoardCell landing)
     {
-        final MultipartBody body = new MultipartBody.Builder()
+        if (landing != null ? !canSubmitToTile(landing, playerRsn)
+            : !isGameAccount(playerRsn) || !bingoBoardState.isVisible() || bingoBoardState.isChutesLadders())
+        {
+            return;
+        }
+        final MultipartBody.Builder body = new MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("source", "runelite_plugin")
             .addFormDataPart("eventId", drop.getEventId())
@@ -3244,13 +4585,17 @@ public class ParentsGuildPlugin extends Plugin
             .addFormDataPart("worldX", Integer.toString(drop.getLocation().getX()))
             .addFormDataPart("worldY", Integer.toString(drop.getLocation().getY()))
             .addFormDataPart("plane", Integer.toString(drop.getLocation().getPlane()))
-            .addFormDataPart("proof", "parentsguild-bingo-drop.png", RequestBody.create(PNG, screenshotBytes))
-            .build();
+            .addFormDataPart("proof", "parentsguild-bingo-drop.png", RequestBody.create(PNG, screenshotBytes));
+        if (landing != null)
+        {
+            body.addFormDataPart("tileId", landing.getTileId());
+            body.addFormDataPart("visitId", landing.getVisitId());
+        }
 
         final Request request = new Request.Builder()
             .url(endpoint)
             .header("Accept", "application/json")
-            .post(body)
+            .post(body.build())
             .build();
 
         okHttpClient.newCall(request).enqueue(new Callback()
@@ -3304,6 +4649,54 @@ public class ParentsGuildPlugin extends Plugin
         });
     }
 
+    private void persistPendingLifetimeLoot()
+    {
+        if (configManager != null)
+        {
+            configManager.setConfiguration("parentsguild", LIFETIME_LOOT_CONFIG_KEY, gson.toJson(lifetimeLootQueue));
+        }
+    }
+
+    private void loadPendingLifetimeLoot()
+    {
+        if (configManager == null) return;
+        restorePendingLifetimeLoot(configManager.getConfiguration("parentsguild", LIFETIME_LOOT_CONFIG_KEY));
+        synchronized (lifetimeLootLock)
+        {
+            if (!lifetimeLootQueue.isEmpty())
+            {
+                lifetimeLootFlushTask = womExecutor.schedule(this::flushLifetimeLootQueue, LIFETIME_LOOT_RETRY_MILLIS, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    private void restorePendingLifetimeLoot(String stored)
+    {
+        if (stored == null || stored.trim().isEmpty()) return;
+        synchronized (lifetimeLootLock)
+        {
+            try
+            {
+                final JsonElement parsed = gson.fromJson(stored, JsonElement.class);
+                if (parsed == null || !parsed.isJsonArray()) return;
+                for (JsonElement element : parsed.getAsJsonArray())
+                {
+                    final QueuedLifetimeLoot queued = gson.fromJson(element, QueuedLifetimeLoot.class);
+                    if (queued != null && !cleanText(queued.getEndpoint()).isEmpty() && !cleanText(queued.getPlayerRsn()).isEmpty()
+                        && queued.getDrop() != null && queued.getDrop().getLocation() != null
+                        && !cleanText(queued.getDrop().getEventId()).isEmpty() && queued.getDrop().getQuantity() > 0)
+                    {
+                        lifetimeLootQueue.add(queued);
+                    }
+                }
+            }
+            catch (RuntimeException ex)
+            {
+                log.warn("Unable to restore pending ParentsGuild Lifetime Loot", ex);
+            }
+        }
+    }
+
     private void queueLifetimeLoot(String endpoint, String playerRsn, String sourceName, List<PendingDrop> drops, boolean flushImmediately)
     {
         if (drops.isEmpty())
@@ -3312,62 +4705,79 @@ public class ParentsGuildPlugin extends Plugin
         }
 
         final boolean seasonalWorld = client.getWorldType().contains(WorldType.SEASONAL);
-        for (PendingDrop drop : drops)
+        synchronized (lifetimeLootLock)
         {
-            lifetimeLootQueue.add(new QueuedLifetimeLoot(endpoint, playerRsn, sourceName, drop, seasonalWorld));
-        }
-
-        if (flushImmediately)
-        {
-            if (lifetimeLootFlushTask != null)
+            if (lifetimeLootStopping) return;
+            for (PendingDrop drop : drops)
             {
-                lifetimeLootFlushTask.cancel(false);
-                lifetimeLootFlushTask = null;
+                lifetimeLootQueue.add(new QueuedLifetimeLoot(endpoint, playerRsn, sourceName, drop, seasonalWorld));
             }
-            flushLifetimeLootQueue();
-            return;
-        }
+            persistPendingLifetimeLoot();
 
-        if (lifetimeLootFlushTask == null || lifetimeLootFlushTask.isDone())
-        {
-            lifetimeLootFlushTask = womExecutor.schedule(
-                this::flushLifetimeLootQueue,
-                LIFETIME_LOOT_BATCH_MILLIS,
-                TimeUnit.MILLISECONDS
-            );
-        }
-    }
-
-    private void flushLifetimeLootQueue()
-    {
-        lifetimeLootFlushTask = null;
-        if (lifetimeLootQueue.isEmpty())
-        {
-            return;
-        }
-
-        final List<QueuedLifetimeLoot> batch = new ArrayList<>(lifetimeLootQueue);
-        lifetimeLootQueue.clear();
-        try
-        {
-            submitLifetimeLootBatch(batch);
-        }
-        catch (IOException ex)
-        {
-            log.warn("Lifetime Loot batch submission failed; retrying in one minute", ex);
-            lifetimeLootQueue.addAll(0, batch);
-            if (womExecutor != null)
+            if (flushImmediately)
+            {
+                if (lifetimeLootFlushTask != null)
+                {
+                    lifetimeLootFlushTask.cancel(false);
+                    lifetimeLootFlushTask = null;
+                }
+            }
+            else if (lifetimeLootFlushTask == null || lifetimeLootFlushTask.isDone())
             {
                 lifetimeLootFlushTask = womExecutor.schedule(
                     this::flushLifetimeLootQueue,
-                    LIFETIME_LOOT_RETRY_MILLIS,
+                    LIFETIME_LOOT_BATCH_MILLIS,
                     TimeUnit.MILLISECONDS
                 );
             }
         }
+        if (flushImmediately) flushLifetimeLootQueue();
     }
 
-    private void submitLifetimeLootBatch(List<QueuedLifetimeLoot> batch) throws IOException
+    private void flushLifetimeLootQueue()
+    {
+        final List<QueuedLifetimeLoot> batch;
+        final ScheduledExecutorService executor = womExecutor;
+        synchronized (lifetimeLootLock)
+        {
+            lifetimeLootFlushTask = null;
+            if (lifetimeLootStopping || lifetimeLootQueue.isEmpty() || !lifetimeLootUploadInFlight.compareAndSet(false, true))
+            {
+                return;
+            }
+
+            batch = new ArrayList<>(lifetimeLootQueue.subList(0, Math.min(lifetimeLootQueue.size(), LIFETIME_LOOT_BATCH_MAX_ENTRIES)));
+        }
+        submitLifetimeLootBatch(batch, error -> {
+            lifetimeLootUploadInFlight.set(false);
+            synchronized (lifetimeLootLock)
+            {
+                if (lifetimeLootStopping || womExecutor != executor) return;
+                if (error == null)
+                {
+                    lifetimeLootQueue.subList(0, batch.size()).clear();
+                    persistPendingLifetimeLoot();
+                    if (!lifetimeLootQueue.isEmpty())
+                    {
+                        if (lifetimeLootFlushTask != null) lifetimeLootFlushTask.cancel(false);
+                        lifetimeLootFlushTask = executor.schedule(this::flushLifetimeLootQueue, 0, TimeUnit.MILLISECONDS);
+                    }
+                }
+                else
+                {
+                    log.warn("Lifetime Loot batch submission failed; retrying in one minute", error);
+                    if (lifetimeLootFlushTask != null) lifetimeLootFlushTask.cancel(false);
+                    lifetimeLootFlushTask = executor.schedule(
+                        this::flushLifetimeLootQueue,
+                        LIFETIME_LOOT_RETRY_MILLIS,
+                        TimeUnit.MILLISECONDS
+                    );
+                }
+            }
+        });
+    }
+
+    private void submitLifetimeLootBatch(List<QueuedLifetimeLoot> batch, Consumer<Exception> onFinished)
     {
         final QueuedLifetimeLoot first = batch.get(0);
         final JsonArray entries = new JsonArray();
@@ -3401,14 +4811,50 @@ public class ParentsGuildPlugin extends Plugin
             .post(body)
             .build();
 
-        try (Response response = okHttpClient.newCall(request).execute())
-        {
-            final String responseBody = response.body() != null ? response.body().string() : "";
-            if (!response.isSuccessful())
+        enqueueWebsiteRequest(request, (code, responseBody) -> {
+            if (code < 200 || code >= 300)
             {
-                throw new IOException("HTTP " + response.code() + " from Lifetime Loot endpoint: " + responseBody);
+                onFinished.accept(new IOException("HTTP " + code + " from Lifetime Loot endpoint: " + responseBody));
+                return;
             }
-            debugLog("Lifetime Loot batch outcome={} entries={}", jsonString(parseResponseJson(responseBody), "outcome"), batch.size());
+            final JsonObject acknowledgement = parseResponseJson(responseBody);
+            if (!isLifetimeLootBatchAcknowledged(acknowledgement, batch.size()))
+            {
+                onFinished.accept(new IOException("Lifetime Loot endpoint did not acknowledge the complete batch."));
+                return;
+            }
+            debugLog("Lifetime Loot batch outcome=batch entries={}", batch.size());
+            onFinished.accept(null);
+        }, onFinished);
+    }
+
+    private static boolean isLifetimeLootBatchAcknowledged(JsonObject response, int expectedEntries)
+    {
+        final JsonElement ok = response.get("ok");
+        final JsonElement outcome = response.get("outcome");
+        if (ok == null || !ok.isJsonPrimitive() || !ok.getAsJsonPrimitive().isBoolean() || !ok.getAsBoolean()
+            || outcome == null || !outcome.isJsonPrimitive() || !outcome.getAsJsonPrimitive().isString()
+            || !"batch".equals(outcome.getAsString())) return false;
+        final int entries = lifetimeLootAcknowledgedCount(response, "entries", expectedEntries);
+        final int recorded = lifetimeLootAcknowledgedCount(response, "recorded", expectedEntries);
+        final int duplicates = lifetimeLootAcknowledgedCount(response, "duplicates", expectedEntries);
+        final int ignored = lifetimeLootAcknowledgedCount(response, "ignored", expectedEntries);
+        return entries == expectedEntries && recorded >= 0 && duplicates >= 0 && ignored >= 0
+            && recorded + duplicates + ignored == expectedEntries;
+    }
+
+    private static int lifetimeLootAcknowledgedCount(JsonObject response, String key, int maximum)
+    {
+        final JsonElement value = response.get(key);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return -1;
+        try
+        {
+            final int count = value.getAsBigDecimal().intValueExact();
+            return count >= 0 && count <= maximum ? count : -1;
+        }
+        catch (NumberFormatException | ArithmeticException error)
+        {
+            return -1;
         }
     }
 
@@ -3416,6 +4862,27 @@ public class ParentsGuildPlugin extends Plugin
 
     void submitBingoTileProof(BingoBoardCell cell)
     {
+        if (!acceptProofInput(EventQueue.getCurrentEvent())) return;
+        synchronized (this)
+        {
+            final PendingProof proof = pendingProof;
+            if (proof != null)
+            {
+                if (!proofContextCurrent(proof)) pendingProof = null;
+                else
+                {
+                    if (proof.retryable && cell != null && proof.cell.getTileId().equals(cell.getTileId())
+                        && proof.cell.getVisitId().equals(cell.getVisitId()) && proofRetrySafe)
+                    {
+                        proof.retryable = false;
+                        submitTileProof(proof.endpoint, proof.player, proof.cell, proof.item,
+                            proof.eventId, proof.capturedAt, proof.image, proof.generation);
+                    }
+                    else notifier.notify("ParentsGuild: " + proofReceipt);
+                    return;
+                }
+            }
+        }
         if (cell == null || cleanText(cell.getTileId()).isEmpty())
         {
             notifier.notify("ParentsGuild: that bingo tile cannot accept proof.");
@@ -3426,12 +4893,6 @@ public class ParentsGuildPlugin extends Plugin
             notifier.notify("ParentsGuild: that bingo tile is already complete.");
             return;
         }
-        if (client.getGameState() != GameState.LOGGED_IN)
-        {
-            notifier.notify("ParentsGuild: log in before capturing bingo proof.");
-            return;
-        }
-
         final String endpoint = resolveBingoProofEndpoint();
         if (!isConfiguredForSubmission(endpoint))
         {
@@ -3439,23 +4900,26 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
-        final Player localPlayer = client.getLocalPlayer();
-        final String playerRsn = cleanText(localPlayer != null ? localPlayer.getName() : "");
-        if (playerRsn.isEmpty())
-        {
-            notifier.notify("ParentsGuild: could not identify the logged-in account for proof.");
-            return;
-        }
-
         final BingoBoardItem selectedItem = selectProofItem(cell);
-        if (selectedItem == null)
+        if (selectedItem != null)
         {
+            clientThread.invoke(() -> captureTileProof(endpoint, cell, selectedItem));
+        }
+    }
+
+    private void captureTileProof(String endpoint, BingoBoardCell cell, BingoBoardItem selectedItem)
+    {
+        final String playerRsn = currentLocalPlayerName();
+        if (client.getGameState() != GameState.LOGGED_IN || !canSubmitProofToTile(cell, playerRsn))
+        {
+            notifier.notify("ParentsGuild: that tile is no longer accepting proof.");
             return;
         }
 
         final String capturedAtUtc = CAPTURED_AT_FORMAT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS));
         final String eventId = buildProofEventId(playerRsn, cell.getTileId(), capturedAtUtc);
-        notifier.notify("ParentsGuild: capturing proof for \"" + cell.getLabel() + "\".");
+        final long generation = gameAccountGeneration;
+        showUiFeedback("Capturing proof: " + cell.getLabel());
         requestPrivacyAwareScreenshot((Image image) -> {
             try
             {
@@ -3466,7 +4930,18 @@ public class ParentsGuildPlugin extends Plugin
                 }
 
                 final byte[] screenshotBytes = toPngBytes(image);
-                submitTileProof(endpoint, playerRsn, cell, selectedItem, eventId, capturedAtUtc, screenshotBytes);
+                synchronized (this)
+                {
+                    if (generation != gameAccountGeneration || !endpoint.equals(resolveBingoProofEndpoint())
+                        || !isGameAccount(playerRsn)) return;
+                    if (proofRetrySafe)
+                    {
+                        if (pendingProof != null) return;
+                        pendingProof = new PendingProof(generation, endpoint, playerRsn, cell,
+                            selectedItem, eventId, capturedAtUtc, screenshotBytes);
+                    }
+                }
+                submitTileProof(endpoint, playerRsn, cell, selectedItem, eventId, capturedAtUtc, screenshotBytes, generation);
             }
             catch (IOException ex)
             {
@@ -3493,9 +4968,9 @@ public class ParentsGuildPlugin extends Plugin
         }
 
         final Object selected = JOptionPane.showInputDialog(
-            null,
-            "Item being submitted",
-            "ParentsGuild Bingo Proof",
+            dialogParent(),
+            ParentsGuildUi.dialogMessage("Item being submitted"),
+            "Submit game proof",
             JOptionPane.PLAIN_MESSAGE,
             null,
             items.toArray(),
@@ -3504,8 +4979,18 @@ public class ParentsGuildPlugin extends Plugin
         return selected instanceof BingoBoardItem ? (BingoBoardItem) selected : null;
     }
 
-    private void submitTileProof(String endpoint, String playerRsn, BingoBoardCell cell, BingoBoardItem selectedItem, String eventId, String capturedAtUtc, byte[] screenshotBytes)
+    private synchronized void submitTileProof(String endpoint, String playerRsn, BingoBoardCell cell, BingoBoardItem selectedItem, String eventId, String capturedAtUtc, byte[] screenshotBytes, long proofGeneration)
     {
+        if (proofGeneration != gameAccountGeneration || !isGameAccount(playerRsn)
+            || !endpoint.equals(resolveBingoProofEndpoint())) return;
+        final PendingProof retained = pendingProof;
+        // A timed-out request may already have advanced the board. The server's
+        // advertised idempotency scope, not the new landing, governs its replay.
+        if (!(retained != null && retained.eventId.equals(eventId) && proofContextCurrent(retained))
+            && !canSubmitProofToTile(cell, playerRsn))
+        {
+            return;
+        }
         final MultipartBody.Builder bodyBuilder = new MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("source", "runelite_plugin")
@@ -3513,6 +4998,10 @@ public class ParentsGuildPlugin extends Plugin
             .addFormDataPart("playerRsn", playerRsn)
             .addFormDataPart("tileId", cell.getTileId())
             .addFormDataPart("capturedAtUtc", capturedAtUtc);
+        if (cell.isChutesLadders())
+        {
+            bodyBuilder.addFormDataPart("visitId", cell.getVisitId());
+        }
         if (selectedItem != null && selectedItem.getItemId() > 0)
         {
             bodyBuilder
@@ -3529,12 +5018,15 @@ public class ParentsGuildPlugin extends Plugin
             .post(body)
             .build();
 
+        setProofReceipt("Uploading proof...", eventId, proofGeneration, endpoint, false, false);
         okHttpClient.newCall(request).enqueue(new Callback()
         {
             @Override
             public void onFailure(Call call, IOException e)
             {
                 log.warn("Bingo proof submission failed", e);
+                setProofReceipt("Proof receipt unknown (upload failed).", eventId, proofGeneration, endpoint,
+                    ambiguousProofTimeout(e), true);
             }
 
             @Override
@@ -3543,8 +5035,10 @@ public class ParentsGuildPlugin extends Plugin
                 try (Response httpResponse = response)
                 {
                     final String responseBody = httpResponse.body() != null ? httpResponse.body().string() : "";
+                    if (proofGeneration != gameAccountGeneration || !endpoint.equals(resolveBingoProofEndpoint())) return;
                     if (!httpResponse.isSuccessful())
                     {
+                        setProofReceipt("Proof rejected: HTTP " + httpResponse.code(), eventId, proofGeneration, endpoint, false, true);
                         log.warn("Bingo proof endpoint returned HTTP {}: {}", httpResponse.code(), responseBody);
                         notifier.notify("ParentsGuild: bingo proof upload failed.");
                         return;
@@ -3552,10 +5046,12 @@ public class ParentsGuildPlugin extends Plugin
 
                     final JsonObject responseJson = parseResponseJson(responseBody);
                     final String outcome = jsonString(responseJson, "outcome");
-                    if ("submitted".equals(outcome))
+                    final String proofMessage = proofSubmissionMessage(outcome,
+                        jsonString(responseJson, "status"), firstNonBlank(jsonString(responseJson, "tileLabel"), cell.getLabel()));
+                    if (!proofMessage.isEmpty())
                     {
-                        final String tileLabel = firstNonBlank(jsonString(responseJson, "tileLabel"), cell.getLabel());
-                        notifier.notify("ParentsGuild: proof submitted for \"" + tileLabel + "\". Pending host approval.");
+                        setProofReceipt(proofMessage, eventId, proofGeneration, endpoint, false, true);
+                        showUiFeedback(proofMessage.replaceFirst("^ParentsGuild: ", ""));
                         if (!queueBingoActionBoardPatch(responseJson, playerRsn))
                         {
                             requestBingoStatusRefresh(true);
@@ -3566,6 +5062,7 @@ public class ParentsGuildPlugin extends Plugin
 
                     if ("no_match".equals(outcome))
                     {
+                        setProofReceipt("Proof not submitted (no match).", eventId, proofGeneration, endpoint, false, true);
                         final String reason = jsonString(responseJson, "reason");
                         debugLog("Quiet bingo proof outcome=no_match tile={} reason={} response={}", cell.getLabel(), reason, responseBody);
                         notifier.notify("ParentsGuild: proof was not submitted" + (reason.isEmpty() ? "." : ": " + reason));
@@ -3577,12 +5074,69 @@ public class ParentsGuildPlugin extends Plugin
                     }
 
                     log.warn("Unexpected bingo proof response: {}", responseBody);
+                    setProofReceipt("Proof receipt unknown (unexpected response).", eventId, proofGeneration, endpoint, false, true);
+                }
+                catch (IOException ex)
+                {
+                    setProofReceipt("Proof receipt unknown (response interrupted).", eventId, proofGeneration, endpoint,
+                        ambiguousProofTimeout(ex), true);
+                }
+                catch (RuntimeException ex)
+                {
+                    setProofReceipt("Proof receipt unknown (invalid response).", eventId, proofGeneration, endpoint, false, true);
                 }
             }
         });
     }
 
     // Screenshot privacy
+
+    static boolean ambiguousProofTimeout(IOException error)
+    {
+        return error instanceof java.net.SocketTimeoutException
+            || (error instanceof java.io.InterruptedIOException && "timeout".equalsIgnoreCase(error.getMessage()));
+    }
+
+    private boolean proofContextCurrent(PendingProof proof)
+    {
+        return proof.generation == gameAccountGeneration && isGameAccount(proof.player)
+            && proof.endpoint.equals(resolveBingoProofEndpoint());
+    }
+
+    private synchronized void setProofReceipt(String message, String eventId, long generation,
+        String endpoint, boolean timeout, boolean finished)
+    {
+        if (generation != gameAccountGeneration || !endpoint.equals(resolveBingoProofEndpoint())) return;
+        final PendingProof proof = pendingProof;
+        if (proof != null && proof.eventId.equals(eventId))
+        {
+            if (finished && timeout && proofRetrySafe && proofContextCurrent(proof))
+            {
+                proof.retryable = true;
+                message = "Proof receipt unknown (timeout). Use Refresh / Retry or the same proof control to retry this capture.";
+            }
+            else if (finished) pendingProof = null;
+        }
+        proofReceipt = message;
+        updateBingoBoardPopup();
+        pushPanelState();
+    }
+
+    private static boolean acceptProofInput(AWTEvent event)
+    {
+        if (!(event instanceof MouseEvent)) return true;
+        final MouseEvent mouse = (MouseEvent) event;
+        return mouse.getClickCount() <= 1 && SwingUtilities.isLeftMouseButton(mouse);
+    }
+
+    private static String proofSubmissionMessage(String outcome, String status, String label)
+    {
+        if (!"approved".equals(outcome) && !"submitted".equals(outcome)) return "";
+        if ("denied".equals(status)) return "ParentsGuild: proof for \"" + label + "\" was denied.";
+        if ("approved".equals(outcome) || "approved".equals(status)) return "ParentsGuild: proof approved for \"" + label + "\".";
+        if ("submitted".equals(outcome)) return "ParentsGuild: proof submitted for \"" + label + "\". Pending host approval.";
+        return "";
+    }
 
     private void requestPrivacyAwareScreenshot(Consumer<Image> consumer)
     {
@@ -3638,6 +5192,57 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     // HTTP and configuration helpers
+
+    private void enqueueWebsiteRequest(Request request, BiConsumer<Integer, String> onResponse, Consumer<Exception> onFailure)
+    {
+        final ScheduledExecutorService owner = womExecutor;
+        if (owner == null || owner.isShutdown()) return;
+        okHttpClient.newCall(request).enqueue(new Callback()
+        {
+            private void deliver(Runnable result)
+            {
+                if (owner == null || owner != womExecutor || owner.isShutdown()) return;
+                try { owner.execute(() -> { if (owner == womExecutor && !owner.isShutdown()) result.run(); }); }
+                catch (RejectedExecutionException ignored) { /* Plugin stopped while the response arrived. */ }
+            }
+
+            @Override
+            public void onFailure(Call call, IOException error)
+            {
+                deliver(() -> onFailure.accept(error));
+            }
+
+            @Override
+            public void onResponse(Call call, Response response)
+            {
+                try (Response closed = response)
+                {
+                    final String body = closed.body() == null ? "" : closed.body().string();
+                    final int code = closed.code();
+                    deliver(() -> {
+                        try { onResponse.accept(code, body); }
+                        catch (Exception error) { onFailure.accept(error); }
+                    });
+                }
+                catch (IOException error) { onFailure(call, error); }
+            }
+        });
+    }
+
+    private void postJsonObjectAsync(String url, JsonObject payload, Consumer<JsonObject> onSuccess, Consumer<Exception> onFailure)
+    {
+        final Request request = new Request.Builder().url(url).header("Accept", "application/json")
+            .post(RequestBody.create(JSON, gson.toJson(payload))).build();
+        enqueueWebsiteRequest(request, (code, body) -> {
+            final JsonObject result = parseResponseJson(body);
+            if (code < 200 || code >= 300)
+            {
+                onFailure.accept(new IOException(firstNonBlank(jsonString(result, "error"), "HTTP " + code)));
+                return;
+            }
+            onSuccess.accept(result);
+        }, onFailure);
+    }
 
     private JsonObject getJsonObject(String url) throws IOException
     {
@@ -3779,6 +5384,18 @@ public class ParentsGuildPlugin extends Plugin
         return base.isEmpty() ? "" : base + "/api/integrations/plugin-location-settings.php";
     }
 
+    private String resolveAttendanceSubmissionEndpoint()
+    {
+        final String base = resolveEndpointBase(config.websiteBaseUrl());
+        return base.isEmpty() ? "" : base + "/api/integrations/attendance-submission.php";
+    }
+
+    private String resolvePluginPairingEndpoint()
+    {
+        final String base = resolveEndpointBase(config.websiteBaseUrl());
+        return base.isEmpty() ? "" : base + "/api/integrations/plugin-pairing.php";
+    }
+
     private String resolveClanChatRelayEndpoint()
     {
         final String base = resolveEndpointBase(config.websiteBaseUrl());
@@ -3791,6 +5408,38 @@ public class ParentsGuildPlugin extends Plugin
         return base.isEmpty() || rankName.isEmpty()
             ? ""
             : base + "/api/integrations/clan-rank-icon.php?rank=" + urlEncode(rankName);
+    }
+
+    void loadProfileRankIcon(String rankName, Consumer<BufferedImage> callback)
+    {
+        final String cleanedRankName = cleanText(rankName);
+        if (cleanedRankName.isEmpty() || "-".equals(cleanedRankName) || callback == null)
+        {
+            return;
+        }
+
+        final ScheduledExecutorService owner = womExecutor;
+        if (owner == null || owner.isShutdown())
+        {
+            return;
+        }
+        final String endpoint = resolveClanRankIconEndpoint(cleanedRankName);
+        if (endpoint.isEmpty()) return;
+
+        try
+        {
+            owner.execute(() -> {
+                if (owner != womExecutor || owner.isShutdown()) return;
+                final BufferedImage image = loadRemoteImage(endpoint);
+                SwingUtilities.invokeLater(() -> {
+                    if (owner == womExecutor && !owner.isShutdown()) callback.accept(image);
+                });
+            });
+        }
+        catch (RejectedExecutionException ignored)
+        {
+            // The plugin may stop between checking the executor and submitting the task.
+        }
     }
 
     private void requestWomPlayerUpdate(String playerRsn)
@@ -3813,20 +5462,16 @@ public class ParentsGuildPlugin extends Plugin
                 .header("Accept", "application/json")
                 .post(RequestBody.create(JSON, "{}"))
                 .build();
-            try (Response response = okHttpClient.newCall(request).execute())
-            {
-                final String body = response.body() != null ? response.body().string() : "";
-                if (!response.isSuccessful())
+            enqueueWebsiteRequest(request, (code, body) -> {
+                if (code < 200 || code >= 300)
                 {
-                    log.warn("WOM player update failed for {} with HTTP {}: {}", cleanedRsn, response.code(), body);
+                    log.warn("WOM player update failed for {} with HTTP {}: {}", cleanedRsn, code, body);
                     return;
                 }
                 debugLog("WOM player update triggered for {}", cleanedRsn);
-            }
-            catch (IOException | RuntimeException ex)
-            {
+            }, ex -> {
                 log.warn("Failed to trigger WOM player update for {}", cleanedRsn, ex);
-            }
+            });
         });
     }
 
@@ -3855,6 +5500,7 @@ public class ParentsGuildPlugin extends Plugin
         applyClanPanelRefreshInterval(payload);
         if (!jsonBoolean(payload, "matched"))
         {
+            attendanceRosterNames = Collections.emptyMap();
             return WomPanelState.message("Clan panel unavailable.", "This account is not on the active ParentsGuild roster.");
         }
         if (jsonBoolean(payload, "unchanged"))
@@ -3869,6 +5515,7 @@ public class ParentsGuildPlugin extends Plugin
             clanPanelRevisionOwner = normalizedRsn;
         }
 
+        updateAttendanceRoster(jsonArray(payload, "attendanceRoster"));
         final ClanProfileState profile = parseClanProfileState(jsonObject(payload, "profile"), cleanedRsn);
         final BingoPanelState bingo = parseBingoPanelState(jsonObject(payload, "bingo"));
         final WomEventsPayload womEvents = parseWomEventsPayload(jsonObject(payload, "womEvents"));
@@ -4110,6 +5757,21 @@ public class ParentsGuildPlugin extends Plugin
         return results;
     }
 
+    private void updateAttendanceRoster(JsonArray roster)
+    {
+        final Map<String, String> nextRoster = new LinkedHashMap<>();
+        for (JsonElement element : roster)
+        {
+            final String rsn = cleanText(element.getAsString());
+            final String normalized = normalizeName(rsn);
+            if (!normalized.isEmpty())
+            {
+                nextRoster.put(normalized, rsn);
+            }
+        }
+        attendanceRosterNames = nextRoster.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(nextRoster);
+    }
+
     // URL helpers
 
     private static String resolveEndpointBase(String baseUrl)
@@ -4203,7 +5865,7 @@ public class ParentsGuildPlugin extends Plugin
 
             handleSubmissionNotifications(jsonArray(payload, "submissionNotifications"), playerRsn);
             handleCompletionNotifications(jsonArray(payload, "completionNotifications"), playerRsn);
-            return new BingoOverlayState(true, bingoName, teamName, timeText);
+            return new BingoOverlayState(true, bingoName, teamName, timeText, Collections.emptyList());
         }
     }
 
@@ -4290,7 +5952,7 @@ public class ParentsGuildPlugin extends Plugin
         }
     }
 
-    private BingoBoardState fetchBingoBoardState(String endpoint, String playerRsn) throws IOException
+    private JsonObject fetchBingoBoardPayload(String endpoint, String playerRsn) throws IOException
     {
         final String url = endpoint + (endpoint.contains("?") ? "&" : "?") + "playerRsn=" + URLEncoder.encode(playerRsn, StandardCharsets.UTF_8.toString());
         final Request request = new Request.Builder()
@@ -4306,12 +5968,16 @@ public class ParentsGuildPlugin extends Plugin
                 throw new IOException("HTTP " + response.code() + " for " + endpoint + ": " + responseBody);
             }
 
-            return parseBingoBoardPayload(parseResponseJson(responseBody), playerRsn, endpoint);
+            return parseResponseJson(responseBody);
         }
     }
 
     private BingoBoardState parseBingoBoardPayload(JsonObject payload, String playerRsn, String endpoint)
     {
+        if (payload.has("ok") && !jsonBoolean(payload, "ok"))
+        {
+            return bingoBoardState;
+        }
         final String receivedBoardRevision = cleanText(jsonString(payload, "boardRevision"));
         if (receivedBoardRevision.matches("[a-f0-9]{40}"))
         {
@@ -4323,25 +5989,52 @@ public class ParentsGuildPlugin extends Plugin
             bingoNotificationRevision = receivedNotificationRevision;
         }
 
-        if (jsonBoolean(payload, "active") && jsonBoolean(payload, "matched"))
+        if (jsonBoolean(payload, "unchanged") && !payload.has("team") && !bingoBoardCachedPayload.isEmpty()
+            && (!payload.has("active") || jsonBoolean(payload, "active"))
+            && (!payload.has("matched") || jsonBoolean(payload, "matched")))
         {
-            final String overlayTimeText = jsonString(payload, "overlayDateTime");
-            if (!overlayTimeText.isEmpty())
+            final JsonObject merged = parseResponseJson(bingoBoardCachedPayload);
+            if (!payload.has("gameType") || gameType(payload).equals(gameType(merged)))
             {
-                bingoOverlayState = new BingoOverlayState(true, jsonString(payload, "bingoName"), jsonString(payload, "teamName"), overlayTimeText);
+                for (Map.Entry<String, JsonElement> field : payload.entrySet())
+                {
+                    merged.add(field.getKey(), field.getValue());
+                }
+                payload = merged;
             }
-            handleSubmissionNotifications(jsonArray(payload, "submissionNotifications"), playerRsn);
-            handleCompletionNotifications(jsonArray(payload, "completionNotifications"), playerRsn);
         }
-        else
-        {
-            bingoOverlayState = BingoOverlayState.hidden();
-        }
-
-        if (jsonBoolean(payload, "unchanged") && !payload.has("team"))
+        if (!payload.has("active") || !payload.has("matched"))
         {
             return bingoBoardState;
         }
+        if (!jsonBoolean(payload, "active") || !jsonBoolean(payload, "matched"))
+        {
+            bingoBoardCachedPayload = "";
+            bingoBoardRevision = "";
+            bingoNotificationRevision = "";
+            bingoOverlayState = BingoOverlayState.hidden();
+            return BingoBoardState.hidden();
+        }
+
+        final String gameType = gameType(payload);
+        final boolean chutesLadders = "chutes_ladders".equals(gameType);
+        final JsonObject team = jsonObject(payload, "team");
+        final JsonObject boardRace = jsonObject(payload, "chutesLadders");
+        final JsonObject teamRace = jsonObject(team, "chutesLadders");
+        final JsonObject race = boardRace.entrySet().isEmpty() ? teamRace : boardRace;
+        final String rawBaselineWarning = buildMetricBaselineWarning(payload, team, race, chutesLadders);
+        final String metricBaselineWarning = isOfflineWomContext(playerRsn) ? loggedOutBaselineWarning(rawBaselineWarning) : rawBaselineWarning;
+        final JsonArray pendingProofTaskArray = boardRace.has("pendingProofTasks")
+            ? jsonArray(boardRace, "pendingProofTasks")
+            : (teamRace.has("pendingProofTasks") ? jsonArray(teamRace, "pendingProofTasks") : jsonArray(race, "pendingProofTasks"));
+        final String currentTileId = jsonString(race, "currentTileId");
+        final String visitId = jsonString(race, "visitId");
+        final String bingoName = jsonString(payload, "bingoName");
+        final String teamName = jsonString(payload, "teamName");
+        final List<OverlayTask> tasks = parseOverlayTasks(payload, chutesLadders, currentTileId, visitId);
+        bingoOverlayState = new BingoOverlayState(true, bingoName, teamName, jsonString(payload, "overlayDateTime"), tasks);
+        handleSubmissionNotifications(jsonArray(payload, "submissionNotifications"), playerRsn);
+        handleCompletionNotifications(jsonArray(payload, "completionNotifications"), playerRsn);
 
         final JsonObject cachedPayload = parseResponseJson(payload.toString());
         cachedPayload.remove("overlayDateTime");
@@ -4356,20 +6049,16 @@ public class ParentsGuildPlugin extends Plugin
             return bingoBoardState;
         }
         bingoBoardCachedPayload = payloadSignature;
+        bingoBoardArtworkPayload = cachedPayload;
+        composedMetricImages.clear();
+        composedItemImages.clear();
 
-        if (!jsonBoolean(payload, "active") || !jsonBoolean(payload, "matched"))
-        {
-            return BingoBoardState.hidden();
-        }
-
-        final String bingoName = jsonString(payload, "bingoName");
-        final String teamName = jsonString(payload, "teamName");
-        final JsonObject team = jsonObject(payload, "team");
         final int rowsCount = Math.max(1, jsonInt(team, "rowsCount"));
         final int colsCount = Math.max(1, jsonInt(team, "colsCount"));
         final List<String> teamMembers = parseBoardTeamMembers(team);
         final JsonArray gridArray = jsonArray(team, "grid");
         final List<List<BingoBoardCell>> grid = new ArrayList<>();
+        final Set<String> additionalProofVisits = new HashSet<>();
         for (JsonElement rowElement : gridArray)
         {
             if (!rowElement.isJsonArray())
@@ -4385,18 +6074,39 @@ public class ParentsGuildPlugin extends Plugin
                     continue;
                 }
 
-                final JsonObject tile = tileElement.getAsJsonObject();
-                final String label = firstNonBlank(
-                    jsonString(tile, "label"),
-                    jsonString(tile, "dropItemName"),
-                    multiItemTileLabel(tile),
-                    jsonString(tile, "metricLabel"),
-                    normalizeTileTypeLabel(jsonString(tile, "tileType"))
-                );
+                final JsonObject originalTile = tileElement.getAsJsonObject();
+                final boolean revealed = !chutesLadders || jsonBoolean(originalTile, "isRevealed");
+                final JsonObject tile = revealed ? originalTile : new JsonObject();
+                final int squareNumber = jsonInt(originalTile, "squareNumber");
+                final String tileVisitId = jsonString(tile, "visitId");
+                if (chutesLadders && revealed && !tileVisitId.isEmpty()
+                    && jsonBoolean(tile, "canSubmitVisitProof") && !jsonBoolean(tile, "isCompleted"))
+                {
+                    additionalProofVisits.add(jsonString(tile, "id") + "/" + tileVisitId);
+                }
+                final boolean actionable = !chutesLadders || (revealed
+                    && (!tile.has("isActiveVisit") || jsonBoolean(tile, "isActiveVisit"))
+                    && "active".equals(jsonString(race, "status"))
+                    && !currentTileId.isEmpty() && currentTileId.equals(jsonString(tile, "id"))
+                    && !visitId.isEmpty() && visitId.equals(tileVisitId)
+                    && squareNumber > 0 && squareNumber == jsonInt(race, "position"));
+                final String tileType = normalizeName(jsonString(tile, "tileType"));
+                final String label = "multi_metric".equals(tileType)
+                    ? firstNonBlank(multiMetricTileLabel(tile), jsonString(tile, "label"), "Multi metric")
+                    : firstNonBlank(
+                        jsonString(tile, "label"),
+                        jsonString(tile, "dropItemName"),
+                        multiItemTileLabel(tile),
+                        jsonString(tile, "metricLabel"),
+                        normalizeTileTypeLabel(jsonString(tile, "tileType"))
+                    );
                 row.add(new BingoBoardCell(
                     jsonString(tile, "id"),
-                    label,
-                    buildBoardTooltip(tile),
+                    boardWorkerNames(tile),
+                    boardWorkerNames(tile).stream().anyMatch(name -> normalizeName(name).equals(normalizeName(playerRsn))),
+                    revealed ? label : "",
+                    revealed ? buildBoardTooltip(tile) : "",
+                    revealed ? buildBoardDetails(tile) : "",
                     buildBoardProgressText(tile),
                     jsonBoolean(tile, "isCompleted"),
                     jsonBoolean(tile, "pendingClaim"),
@@ -4411,7 +6121,8 @@ public class ParentsGuildPlugin extends Plugin
                     Math.max(0, jsonInt(tile, "pendingCompletions")),
                     parseMultiItemTileItems(tile),
                     boardTileImage(endpoint, tile),
-                    multiMetricTileAcceptsScreenshotProof(tile)
+                    multiMetricTileAcceptsScreenshotProof(tile),
+                    squareNumber, revealed, tileVisitId, actionable, chutesLadders, jsonInt(tile, "dropItemId")
                 ));
             }
             if (!row.isEmpty())
@@ -4420,12 +6131,230 @@ public class ParentsGuildPlugin extends Plugin
             }
         }
 
-        if (bingoName.isEmpty() || teamName.isEmpty() || grid.isEmpty())
+        final List<BingoBoardCell> pendingProofTasks = new ArrayList<>();
+        for (JsonElement taskElement : pendingProofTaskArray)
         {
-            return BingoBoardState.hidden();
+            if (!taskElement.isJsonObject())
+            {
+                continue;
+            }
+            final JsonObject task = taskElement.getAsJsonObject();
+            final BingoBoardCell pending = parseAdditionalProofTask(task);
+            if (pending == null)
+            {
+                continue;
+            }
+            final String key = pending.getTileId() + "/" + pending.getVisitId();
+            additionalProofVisits.add(key);
+            if (pendingProofTasks.stream().noneMatch(existing -> key.equals(existing.getTileId() + "/" + existing.getVisitId())))
+            {
+                pendingProofTasks.add(pending);
+            }
         }
 
-        return new BingoBoardState(true, bingoName, teamName, teamMembers, rowsCount, colsCount, grid);
+        return new BingoBoardState(true, bingoName, teamName, teamMembers, rowsCount, colsCount, grid,
+            gameType, chutesLadders ? parseChutesLadders(race) : null, Collections.unmodifiableSet(additionalProofVisits),
+            Collections.unmodifiableList(pendingProofTasks), metricBaselineWarning);
+    }
+
+    private static String buildMetricBaselineWarning(JsonObject payload, JsonObject team, JsonObject race, boolean chutesLadders)
+    {
+        if (!chutesLadders)
+        {
+            return "";
+        }
+        final String status = jsonString(race, "status");
+        if ("finished".equals(status) || "completed".equals(status))
+        {
+            return "";
+        }
+        final String tileId = jsonString(race, "currentTileId");
+        final String visitId = jsonString(race, "visitId");
+        boolean currentMetricVisit = false;
+        for (JsonElement rowElement : jsonArray(team, "grid"))
+        {
+            if (!rowElement.isJsonArray())
+            {
+                continue;
+            }
+            for (JsonElement tileElement : rowElement.getAsJsonArray())
+            {
+                if (!tileElement.isJsonObject())
+                {
+                    continue;
+                }
+                final JsonObject tile = tileElement.getAsJsonObject();
+                final String tileType = normalizeName(jsonString(tile, "tileType"));
+                if (tileId.equals(jsonString(tile, "id")) && !visitId.isEmpty()
+                    && visitId.equals(jsonString(tile, "visitId"))
+                    && ("metric".equals(tileType) || "multi_metric".equals(tileType))
+                    && jsonBoolean(tile, "isRevealed") && !jsonBoolean(tile, "isCompleted"))
+                {
+                    currentMetricVisit = true;
+                    break;
+                }
+            }
+            if (currentMetricVisit)
+            {
+                break;
+            }
+        }
+        if (!currentMetricVisit)
+        {
+            return "";
+        }
+        if (!payload.has("metricBaseline") || !payload.get("metricBaseline").isJsonObject())
+        {
+            return "preparing".equals(status)
+                ? "New visit: new baseline required, even on the same square. Log out, click Update WOM, then log back in."
+                : "";
+        }
+        final JsonObject baseline = payload.getAsJsonObject("metricBaseline");
+        if (!baseline.has("ready") || !jsonBoolean(baseline, "ready"))
+        {
+            return jsonBoolean(baseline, "captured")
+                ? "Waiting for teammate baselines."
+                : "New visit: new baseline required, even on the same square. Log out, click Update WOM, then log back in.";
+        }
+        return "";
+    }
+
+    static String loggedOutBaselineWarning(String warning)
+    {
+        return warning.startsWith("New visit:")
+            ? "New visit: new baseline required, even on the same square. You are logged out. Click Update WOM, then log back in."
+            : warning;
+    }
+
+    private static BingoBoardCell parseAdditionalProofTask(JsonObject task)
+    {
+        final String tileId = firstNonBlank(jsonString(task, "id"), jsonString(task, "tileId"));
+        final String visitId = jsonString(task, "visitId");
+        final String tileType = normalizeName(jsonString(task, "tileType"));
+        final boolean supportedType = supportsAdditionalProofType(tileType, multiMetricTileAcceptsScreenshotProof(task));
+        if (tileId.isEmpty() || visitId.isEmpty() || jsonInt(task, "squareNumber") < 1
+            || !jsonBoolean(task, "isVisible") || !jsonBoolean(task, "isRevealed")
+            || !jsonBoolean(task, "canSubmitVisitProof") || jsonBoolean(task, "isCompleted") || !supportedType)
+        {
+            return null;
+        }
+
+        final String label = "multi_metric".equals(tileType)
+            ? firstNonBlank(multiMetricTileLabel(task), jsonString(task, "label"), "Multi metric")
+            : firstNonBlank(jsonString(task, "label"), jsonString(task, "dropItemName"),
+                multiItemTileLabel(task), jsonString(task, "metricLabel"), normalizeTileTypeLabel(tileType));
+        final List<BingoBoardItem> items = parseMultiItemTileItems(task);
+        final List<String> workers = boardWorkerNames(task);
+        return new BingoBoardCell(tileId, workers, false, label, buildBoardTooltip(task), buildBoardDetails(task),
+            buildBoardProgressText(task), false, jsonBoolean(task, "isProvisionallyComplete"), tileType,
+            jsonString(task, "metricKey"), jsonString(task, "metricLabel"), Math.max(0L, jsonLong(task, "progressValue")),
+            Math.max(0L, jsonLong(task, "pendingProgressValue")), Math.max(0L, jsonLong(task, "targetValue")),
+            Math.max(1, jsonInt(task, "requiredCompletions")), Math.max(0, jsonInt(task, "approvedCompletions")),
+            Math.max(0, jsonInt(task, "pendingCompletions")), items, null,
+            multiMetricTileAcceptsScreenshotProof(task), jsonInt(task, "squareNumber"), true, visitId, false, true,
+            jsonInt(task, "dropItemId"));
+    }
+
+    private static boolean supportsAdditionalProofType(String tileType, boolean screenshotProofEnabled)
+    {
+        return "manual".equals(tileType) || "drop".equals(tileType) || "multi_item".equals(tileType)
+            || ("multi_metric".equals(tileType) && screenshotProofEnabled);
+    }
+
+    private static String gameType(JsonObject payload)
+    {
+        final String type = firstNonBlank(jsonString(payload, "gameType"), jsonString(jsonObject(payload, "team"), "gameType"));
+        return "chutes_ladders".equals(type) ? "chutes_ladders" : "bingo";
+    }
+
+    private static List<OverlayTask> parseOverlayTasks(JsonObject payload, boolean race, String tileId, String visitId)
+    {
+        final List<OverlayTask> tasks = new ArrayList<>();
+        for (JsonElement element : jsonArray(payload, "overlayTasks"))
+        {
+            if (!element.isJsonObject())
+            {
+                continue;
+            }
+            final JsonObject task = element.getAsJsonObject();
+            if (race && (tileId.isEmpty() || visitId.isEmpty()
+                || !tileId.equals(jsonString(task, "tileId")) || !visitId.equals(jsonString(task, "visitId"))))
+            {
+                continue;
+            }
+            final String label = firstNonBlank(jsonString(task, "label"), normalizeTileTypeLabel(jsonString(task, "tileType")), "Task");
+            final List<String> requirements = new ArrayList<>();
+            for (JsonElement entry : jsonArray(task, "requirements"))
+            {
+                if (!entry.isJsonObject())
+                {
+                    continue;
+                }
+                final JsonObject requirement = entry.getAsJsonObject();
+                final long pending = jsonLong(requirement, "pendingProgressValue");
+                final long target = jsonLong(requirement, "targetValue");
+                final String progress = formatMetricValue(jsonLong(requirement, "progressValue"))
+                    + (target > 0 ? " / " + formatMetricValue(target) : "")
+                    + (pending > 0 ? " (+" + formatMetricValue(pending) + " pending)" : "");
+                requirements.add(firstNonBlank(jsonString(requirement, "label"), "Target") + ": " + progress);
+            }
+            tasks.add(new OverlayTask(label, jsonString(task, "progressText"), jsonString(task, "status"), requirements));
+        }
+        return tasks;
+    }
+
+    private ChutesLaddersState parseChutesLadders(JsonObject race)
+    {
+        final List<BoardConnection> connections = new ArrayList<>();
+        for (JsonElement entry : jsonArray(race, "connections"))
+        {
+            if (entry.isJsonObject())
+            {
+                final JsonObject connection = entry.getAsJsonObject();
+                connections.add(new BoardConnection(jsonInt(connection, "from"), jsonInt(connection, "to")));
+            }
+        }
+        final List<BoardPiece> pieces = new ArrayList<>();
+        final String websiteBase = resolveEndpointBase(config.websiteBaseUrl());
+        for (JsonElement entry : jsonArray(race, "pieces"))
+        {
+            if (entry.isJsonObject())
+            {
+                final JsonObject piece = entry.getAsJsonObject();
+                pieces.add(new BoardPiece(jsonString(piece, "teamId"), jsonString(piece, "teamName"),
+                    jsonInt(piece, "position"), jsonInt(piece, "finishPlace"),
+                    loadBoardTileImage(configuredPieceUrl(websiteBase, jsonString(piece, "pieceUrl")))));
+            }
+        }
+        final Set<Integer> visited = new HashSet<>();
+        for (JsonElement square : jsonArray(race, "visitedSquares"))
+        {
+            if (square.isJsonPrimitive() && square.getAsJsonPrimitive().isNumber())
+            {
+                visited.add(square.getAsInt());
+            }
+        }
+        return new ChutesLaddersState(jsonInt(race, "position"), jsonString(race, "status"),
+            jsonString(race, "visitId"), jsonString(race, "currentTileId"), jsonInt(race, "finishPlace"), visited, pieces, connections);
+    }
+
+    private static String configuredPieceUrl(String websiteBase, String pieceUrl)
+    {
+        if (websiteBase.isEmpty() || pieceUrl.isEmpty())
+        {
+            return "";
+        }
+        try
+        {
+            final URI base = URI.create(websiteBase + "/");
+            final URI url = base.resolve(pieceUrl);
+            return base.getScheme().equalsIgnoreCase(url.getScheme())
+                && base.getAuthority() != null && base.getAuthority().equalsIgnoreCase(url.getAuthority()) ? url.toString() : "";
+        }
+        catch (IllegalArgumentException ex)
+        {
+            return "";
+        }
     }
 
     private static List<String> parseBoardTeamMembers(JsonObject team)
@@ -4525,6 +6454,72 @@ public class ParentsGuildPlugin extends Plugin
         return false;
     }
 
+    private static String multiMetricTileLabel(JsonObject tile)
+    {
+        if (!"multi_metric".equals(normalizeName(jsonString(tile, "tileType"))))
+        {
+            return "";
+        }
+
+        final List<String> labels = new ArrayList<>();
+        for (JsonElement metricElement : jsonArray(tile, "multiMetrics"))
+        {
+            if (!metricElement.isJsonObject())
+            {
+                continue;
+            }
+            final String label = multiMetricEntryLabel(metricElement.getAsJsonObject());
+            if (!label.isEmpty())
+            {
+                labels.add(label);
+            }
+        }
+        if (labels.isEmpty())
+        {
+            return "";
+        }
+        if (labels.size() == 1)
+        {
+            return labels.get(0);
+        }
+        return labels.get(0) + " / " + labels.get(1) + (labels.size() > 2 ? " +" + (labels.size() - 2) : "");
+    }
+
+    private static String multiMetricEntryLabel(JsonObject metric)
+    {
+        final String configuredLabel = cleanText(jsonString(metric, "label"));
+        if (!configuredLabel.isEmpty())
+        {
+            return configuredLabel;
+        }
+
+        String value = cleanText(jsonString(metric, "metricKey"));
+        final int separator = value.indexOf(':');
+        if (separator >= 0)
+        {
+            value = value.substring(separator + 1);
+        }
+        value = value.replace('_', ' ').replace('-', ' ').trim();
+        if (value.isEmpty())
+        {
+            return "Metric";
+        }
+        final StringBuilder label = new StringBuilder();
+        for (String part : value.split("\\s+"))
+        {
+            if (part.isEmpty())
+            {
+                continue;
+            }
+            if (label.length() > 0)
+            {
+                label.append(' ');
+            }
+            label.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+        }
+        return label.toString();
+    }
+
     private static String buildBoardTooltip(JsonObject tile)
     {
         final List<String> lines = new ArrayList<>();
@@ -4566,11 +6561,176 @@ public class ParentsGuildPlugin extends Plugin
             lines.add("<b>Rules:</b> Each counted claim must be from a different team account.");
         }
 
+        if ("multi_metric".equals(tileType))
+        {
+            lines.add("<b>Required metrics:</b>");
+            for (JsonElement metricElement : jsonArray(tile, "multiMetrics"))
+            {
+                if (!metricElement.isJsonObject())
+                {
+                    continue;
+                }
+                final JsonObject metric = metricElement.getAsJsonObject();
+                final long target = Math.max(1L, jsonLong(metric, "targetValue"));
+                final long progress = Math.max(0L, jsonLong(metric, "progressValue"));
+                lines.add(escapeTooltipHtml(multiMetricEntryLabel(metric)) + ": "
+                    + compactMetricValue(Math.min(progress, target)) + "/" + compactMetricValue(target));
+            }
+        }
+
         if ("participant".equals(normalizeName(jsonString(tile, "metricScope"))))
         {
             lines.add("<b>Rules:</b> One team account must meet this metric.");
         }
         return lines.isEmpty() ? "" : "<html>" + String.join("<br>", lines) + "</html>";
+    }
+
+    private static List<String> boardWorkerNames(JsonObject tile)
+    {
+        final List<String> names = new ArrayList<>();
+        if (!jsonBoolean(tile, "isCompleted"))
+        {
+            for (JsonElement element : jsonArray(tile, "workers"))
+            {
+                if (element.isJsonObject())
+                {
+                    final String name = cleanText(jsonString(element.getAsJsonObject(), "rsn"));
+                    if (!name.isEmpty())
+                    {
+                        names.add(name);
+                    }
+                }
+            }
+        }
+        return names;
+    }
+
+    void loadBingoTileDetails(BingoBoardCell cell, Consumer<String> callback)
+    {
+        clientThread.invoke(() -> {
+            final ClanChannel channel = client.getClanChannel();
+            final boolean available = client.getGameState() == GameState.LOGGED_IN && channel != null
+                && (clanChatRelayClanName.isEmpty() || normalizeName(channel.getName()).equals(clanChatRelayClanName));
+            final Set<String> onlineNames = new HashSet<>();
+            if (available)
+            {
+                channel.getMembers().forEach(member -> onlineNames.add(normalizeName(member.getName())));
+            }
+            final List<String> workers = new ArrayList<>();
+            for (String name : cell.getWorkerNames())
+            {
+                final boolean online = onlineNames.contains(normalizeName(name));
+                final String color = !available ? "999999" : online ? "49e064" : "e05a5a";
+                final String status = !available ? "Unknown" : online ? "Online" : "Offline";
+                workers.add("<font color='#" + color + "'>&#9679;</font> " + escapeTooltipHtml(name)
+                    + " <small>(" + status + ")</small>");
+            }
+            final String workerSection = workers.isEmpty() ? "" : "<b>Working on this</b><br>"
+                + String.join("<br>", workers) + "<br>Everyone on the team can still contribute.<br><br>";
+            final String html = "<html>" + workerSection + cell.getDetailsText().replaceFirst("<html>", "");
+            SwingUtilities.invokeLater(() -> callback.accept(html));
+        });
+    }
+
+    private static String buildBoardDetails(JsonObject tile)
+    {
+        final List<String> sections = new ArrayList<>();
+        final String description = cleanText(jsonString(tile, "description"));
+        if (!description.isEmpty())
+        {
+            sections.add("<b>Description</b><br>" + escapeTooltipHtml(description));
+        }
+
+        final String tileType = normalizeName(jsonString(tile, "tileType"));
+        sections.add("<b>Tracking</b><br>" + escapeTooltipHtml(boardTrackingLabel(tileType)));
+
+        final String target = boardTargetLabel(tile, tileType);
+        if (!target.isEmpty())
+        {
+            sections.add("<b>Target</b><br>" + escapeTooltipHtml(target));
+        }
+
+        sections.add("<b>Eligible players</b><br>"
+            + ("participant".equals(normalizeName(jsonString(tile, "metricScope")))
+                ? "One team account must meet the target."
+                : "Any team member may contribute."));
+        sections.add("<b>Proof</b><br>" + escapeTooltipHtml(boardProofLabel(tile, tileType)));
+
+        String rules = buildBoardTooltip(tile).replace("<html>", "").replace("</html>", "");
+        if (!description.isEmpty())
+        {
+            final String escapedDescription = escapeTooltipHtml(description);
+            if (rules.equals(escapedDescription))
+            {
+                rules = "";
+            }
+            else if (rules.startsWith(escapedDescription + "<br>"))
+            {
+                rules = rules.substring(escapedDescription.length() + "<br>".length());
+            }
+        }
+        if (!rules.isEmpty())
+        {
+            sections.add("<b>What counts</b><br>" + rules);
+        }
+        return "<html>" + String.join("<br><br>", sections) + "</html>";
+    }
+
+    private static String boardTrackingLabel(String tileType)
+    {
+        switch (tileType)
+        {
+            case "metric":
+                return "Wise Old Man metric";
+            case "multi_metric":
+                return "Wise Old Man metrics";
+            case "drop":
+                return "Automatic loot drop";
+            case "multi_item":
+                return "Multiple item proofs";
+            case "manual":
+                return "Manual screenshot proof";
+            case "wildcard":
+                return "Wildcard proof";
+            default:
+                return "Manual completion";
+        }
+    }
+
+    private static String boardTargetLabel(JsonObject tile, String tileType)
+    {
+        if ("metric".equals(tileType))
+        {
+            final String label = firstNonBlank(jsonString(tile, "metricLabel"), "Metric");
+            return label + ": " + compactMetricValue(Math.max(0L, jsonLong(tile, "targetValue")))
+                + metricProgressSuffix(label);
+        }
+        if ("multi_metric".equals(tileType))
+        {
+            return "Complete every listed metric.";
+        }
+
+        final int required = Math.max(1, jsonInt(tile, "requiredCompletions"));
+        if ("multi_item".equals(tileType))
+        {
+            return "all".equals(normalizeName(jsonString(tile, "multiItemRequirement")))
+                ? "All listed items."
+                : required + " listed item" + (required == 1 ? "." : "s.");
+        }
+        return required + " completion" + (required == 1 ? "." : "s.");
+    }
+
+    private static String boardProofLabel(JsonObject tile, String tileType)
+    {
+        if ("metric".equals(tileType) || "multi_metric".equals(tileType))
+        {
+            return "Wise Old Man confirms progress automatically.";
+        }
+        if ("drop".equals(tileType))
+        {
+            return "Loot is detected automatically. Use the yellow camera button only if it is missed.";
+        }
+        return "Use the yellow camera button to submit screenshot proof.";
     }
 
     private static String escapeTooltipHtml(String value)
@@ -4611,6 +6771,28 @@ public class ParentsGuildPlugin extends Plugin
                 return compactMetricValue(Math.min(progressValue, targetValue)) + "(+" + compactMetricValue(pendingProgressValue) + ")/" + compactMetricValue(targetValue) + suffix;
             }
             return compactMetricValue(Math.min(progressValue, targetValue)) + "/" + compactMetricValue(targetValue) + suffix;
+        }
+
+        if ("multi_metric".equals(tileType))
+        {
+            int total = 0;
+            int complete = 0;
+            for (JsonElement metricElement : jsonArray(tile, "multiMetrics"))
+            {
+                if (!metricElement.isJsonObject())
+                {
+                    continue;
+                }
+                final JsonObject metric = metricElement.getAsJsonObject();
+                final long target = Math.max(1L, jsonLong(metric, "targetValue"));
+                final long progress = Math.max(0L, jsonLong(metric, "progressValue"));
+                total++;
+                if (jsonBoolean(metric, "isMet") || progress >= target)
+                {
+                    complete++;
+                }
+            }
+            return total > 0 ? complete + "/" + total + " metrics" : "";
         }
 
         if (approvedCompletions > 0)
@@ -4658,12 +6840,19 @@ public class ParentsGuildPlugin extends Plugin
             return multiItemTileImage(tile);
         }
 
+        if ("multi_metric".equals(normalizeName(jsonString(tile, "tileType"))))
+        {
+            return multiMetricTileImage(endpoint, tile);
+        }
+
         int itemId = jsonInt(tile, "dropItemId");
         if (itemId > 0)
         {
             try
             {
-                return itemManager.getImage(itemId);
+                final AsyncBufferedImage image = itemManager.getImage(itemId);
+                observeBoardItemImage(image);
+                return image;
             }
             catch (RuntimeException ex)
             {
@@ -4673,12 +6862,25 @@ public class ParentsGuildPlugin extends Plugin
         }
 
         final String metricKey = cleanText(jsonString(tile, "metricKey"));
-        if ("metric".equals(normalizeName(jsonString(tile, "tileType")))
-            && (metricKey.startsWith("skill:") || metricKey.startsWith("boss:") || metricKey.startsWith("activity:")))
+        if ("metric".equals(normalizeName(jsonString(tile, "tileType"))))
         {
-            return loadBoardTileImage(configuredWebsiteApiUrl(endpoint, "/api/bingo-icon.php?metricKey=" + urlEncode(metricKey) + "&format=png"));
+            return loadBoardTileImage(boardMetricIconUrl(endpoint, metricKey));
         }
         return null;
+    }
+
+    private String boardMetricIconUrl(String endpoint, String metricKey)
+    {
+        if ("computed:overall_xp".equals(metricKey))
+        {
+            try { return URI.create(endpoint).resolve("/assets/wom-icon.png").toString(); }
+            catch (IllegalArgumentException ex) { return ""; }
+        }
+        if (metricKey.startsWith("skill:") || metricKey.startsWith("boss:") || metricKey.startsWith("activity:"))
+        {
+            return configuredWebsiteApiUrl(endpoint, "/api/bingo-icon.php?metricKey=" + urlEncode(metricKey) + "&format=png");
+        }
+        return "";
     }
 
     private BufferedImage loadBoardTileImage(String imageUrl)
@@ -4710,7 +6912,6 @@ public class ParentsGuildPlugin extends Plugin
                         log.debug("Failed to load bingo board image {}", imageUrl, ex);
                     }
                     queuedBoardImageUrls.remove(imageUrl);
-                    requestBingoBoardImageRefresh();
                 }
 
                 @Override
@@ -4728,6 +6929,7 @@ public class ParentsGuildPlugin extends Plugin
                         {
                             bingoBoardImageCache.put(imageUrl, image);
                             storeCachedPluginImage(imageUrl, imageBytes);
+                            requestBingoBoardImageRefresh();
                         }
                     }
                     catch (IOException | RuntimeException ex)
@@ -4739,8 +6941,7 @@ public class ParentsGuildPlugin extends Plugin
                     }
                     finally
                     {
-                    queuedBoardImageUrls.remove(imageUrl);
-                    requestBingoBoardImageRefresh();
+                        queuedBoardImageUrls.remove(imageUrl);
                     }
                 }
             });
@@ -4755,6 +6956,7 @@ public class ParentsGuildPlugin extends Plugin
         {
             return memoryImage;
         }
+        if (!boardImageDiskChecked.add(imageUrl)) return null;
         final BufferedImage diskImage = loadCachedPluginImage(imageUrl);
         if (diskImage != null)
         {
@@ -4764,6 +6966,14 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     private BufferedImage multiItemTileImage(JsonObject tile)
+    {
+        synchronized (composedItemImages)
+        {
+            return composeMultiItemTileImage(tile);
+        }
+    }
+
+    private BufferedImage composeMultiItemTileImage(JsonObject tile)
     {
         final List<BufferedImage> images = new ArrayList<>();
         for (JsonElement itemElement : jsonArray(tile, "multiItems"))
@@ -4788,7 +6998,7 @@ public class ParentsGuildPlugin extends Plugin
                 if (image != null)
                 {
                     images.add(image);
-                    image.onLoaded(this::requestBingoBoardImageRefresh);
+                    observeBoardItemImage(image);
                 }
             }
             catch (RuntimeException ex)
@@ -4810,6 +7020,9 @@ public class ParentsGuildPlugin extends Plugin
             return images.get(0);
         }
 
+        final List<BufferedImage> imageKey = new ArrayList<>(images);
+        final BufferedImage cached = composedItemImages.get(imageKey);
+        if (cached != null) return cached;
         final int canvasSize = 96;
         final int slotSize = images.size() <= 2 ? 58 : 44;
         final BufferedImage combined = new BufferedImage(canvasSize, canvasSize, BufferedImage.TYPE_INT_ARGB);
@@ -4840,42 +7053,177 @@ public class ParentsGuildPlugin extends Plugin
         {
             graphics.dispose();
         }
+        composedItemImages.put(imageKey, combined);
         return combined;
+    }
+
+    private BufferedImage multiMetricTileImage(String endpoint, JsonObject tile)
+    {
+        final List<BufferedImage> images = new ArrayList<>();
+        for (JsonElement metricElement : jsonArray(tile, "multiMetrics"))
+        {
+            if (!metricElement.isJsonObject() || images.size() >= 9)
+            {
+                continue;
+            }
+            final String metricKey = cleanText(jsonString(metricElement.getAsJsonObject(), "metricKey"));
+            final BufferedImage image = loadBoardTileImage(boardMetricIconUrl(endpoint, metricKey));
+            if (image != null)
+            {
+                images.add(image);
+            }
+        }
+        if (images.size() <= 1) return composeBingoTileImages(images);
+        return composedMetricImages.computeIfAbsent(new ArrayList<>(images), ParentsGuildPlugin::composeBingoTileImages);
+    }
+
+    private static BufferedImage composeBingoTileImages(List<BufferedImage> images)
+    {
+        if (images.isEmpty())
+        {
+            return null;
+        }
+        if (images.size() == 1)
+        {
+            return images.get(0);
+        }
+
+        final int imageCount = Math.min(9, images.size());
+        final int columns = imageCount <= 2 ? 2 : (imageCount <= 4 ? 2 : 3);
+        final int rows = (int) Math.ceil(imageCount / (double) columns);
+        final int cellSize = 48;
+        final int canvasWidth = columns * cellSize;
+        final int canvasHeight = rows * cellSize;
+        final int cellWidth = canvasWidth / columns;
+        final int cellHeight = canvasHeight / rows;
+        final BufferedImage combined = new BufferedImage(canvasWidth, canvasHeight, BufferedImage.TYPE_INT_ARGB);
+        final Graphics2D graphics = combined.createGraphics();
+        try
+        {
+            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            graphics.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
+            for (int index = 0; index < imageCount; index++)
+            {
+                final int row = index / columns;
+                final int itemsInRow = row == rows - 1 ? imageCount - (row * columns) : columns;
+                final int rowOffset = ((columns - itemsInRow) * cellWidth) / 2;
+                final int column = index % columns;
+                drawScaledImage(graphics, cropTransparentBorder(images.get(index)), rowOffset + (column * cellWidth), row * cellHeight, cellWidth, cellHeight);
+            }
+        }
+        finally
+        {
+            graphics.dispose();
+        }
+        return combined;
+    }
+
+    static BufferedImage cropTransparentBorder(BufferedImage image)
+    {
+        if (image == null)
+        {
+            return null;
+        }
+
+        int left = image.getWidth();
+        int top = image.getHeight();
+        int right = -1;
+        int bottom = -1;
+        for (int y = 0; y < image.getHeight(); y++)
+        {
+            for (int x = 0; x < image.getWidth(); x++)
+            {
+                if (((image.getRGB(x, y) >>> 24) & 0xff) == 0)
+                {
+                    continue;
+                }
+                left = Math.min(left, x);
+                top = Math.min(top, y);
+                right = Math.max(right, x);
+                bottom = Math.max(bottom, y);
+            }
+        }
+        if (right < left || bottom < top)
+        {
+            return image;
+        }
+        return image.getSubimage(left, top, right - left + 1, bottom - top + 1);
+    }
+
+    private void observeBoardItemImage(AsyncBufferedImage image)
+    {
+        if (image != null && observedItemImages.add(image)) image.onLoaded(() -> {
+            synchronized (composedItemImages) { composedItemImages.clear(); }
+            nativeBoardArtworkDirty.set(true);
+            requestBingoBoardImageRefresh();
+        });
     }
 
     private void requestBingoBoardImageRefresh()
     {
-        if (womExecutor == null || !bingoBoardImageRefreshQueued.compareAndSet(false, true))
+        final ScheduledExecutorService owner = womExecutor;
+        if (owner == null || owner.isShutdown() || !bingoBoardImageRefreshQueued.compareAndSet(false, true))
         {
             return;
         }
-        womExecutor.schedule(() -> {
-            bingoBoardImageRefreshQueued.set(false);
-            refreshBingoBoardImagesFromCache();
-        }, BOARD_IMAGE_REFRESH_DEBOUNCE_MILLIS, TimeUnit.MILLISECONDS);
+        try {
+            owner.schedule(() -> {
+                if (owner != womExecutor || owner.isShutdown()) return;
+                bingoBoardImageRefreshQueued.set(false);
+                refreshBingoBoardImagesFromCache();
+            }, BOARD_IMAGE_REFRESH_DEBOUNCE_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+            if (owner == womExecutor) bingoBoardImageRefreshQueued.set(false);
+        }
     }
 
-    private void refreshBingoBoardImagesFromCache()
+    private synchronized void refreshBingoBoardImagesFromCache()
     {
-        if (!bingoBoardState.isVisible() || bingoBoardCachedPayload.isEmpty())
+        if (!bingoBoardState.isVisible() || bingoBoardArtworkPayload == null)
         {
             updateBingoBoardPopup();
             return;
         }
 
-        final String playerRsn = cleanText(lastLoggedInRsn);
         final String endpoint = resolveBingoBoardEndpoint();
-        if (playerRsn.isEmpty() || endpoint.isEmpty())
+        if ((gameAccount.isEmpty() && offlineWomPlayerRsn.isEmpty()) || endpoint.isEmpty())
         {
             updateBingoBoardPopup();
             return;
         }
 
-        final JsonObject cachedPayload = parseResponseJson(bingoBoardCachedPayload);
-        bingoBoardCachedPayload = "";
-        final BingoBoardState refreshed = parseBingoBoardPayload(cachedPayload, playerRsn, endpoint);
-        applyBingoBoardState(refreshed);
-        updateBingoBoardPopup();
+        final JsonArray artworkGrid = jsonArray(jsonObject(bingoBoardArtworkPayload, "team"), "grid");
+        final List<List<BingoBoardCell>> grid = new ArrayList<>();
+        boolean changed = false;
+        for (int rowIndex = 0; rowIndex < bingoBoardState.getGrid().size(); rowIndex++)
+        {
+            final List<BingoBoardCell> row = new ArrayList<>();
+            final JsonArray artworkRow = rowIndex < artworkGrid.size() && artworkGrid.get(rowIndex).isJsonArray()
+                ? artworkGrid.get(rowIndex).getAsJsonArray() : new JsonArray();
+            for (int col = 0; col < bingoBoardState.getGrid().get(rowIndex).size(); col++)
+            {
+                final BingoBoardCell cell = bingoBoardState.getGrid().get(rowIndex).get(col);
+                final JsonObject tile = col < artworkRow.size() && artworkRow.get(col).isJsonObject()
+                    ? artworkRow.get(col).getAsJsonObject() : new JsonObject();
+                final BufferedImage image = cell.isRevealed() ? boardTileImage(endpoint, tile) : null;
+                row.add(image == cell.getBackgroundImage() ? cell : cell.withBackgroundImage(image));
+                changed |= image != cell.getBackgroundImage();
+            }
+            grid.add(row);
+        }
+        ChutesLaddersState race = bingoBoardState.getRace();
+        if (race != null)
+        {
+            final JsonObject rootRace = jsonObject(bingoBoardArtworkPayload, "chutesLadders");
+            final JsonObject raceData = rootRace.entrySet().isEmpty()
+                ? jsonObject(jsonObject(bingoBoardArtworkPayload, "team"), "chutesLadders") : rootRace;
+            final ChutesLaddersState refreshedRace = parseChutesLadders(raceData);
+            changed |= !Objects.equals(race, refreshedRace);
+            race = refreshedRace;
+        }
+        final boolean nativeArtworkChanged = nativeBoardArtworkDirty.getAndSet(false);
+        if (changed) applyBingoBoardState(bingoBoardState.withGrid(grid).withRace(race));
+        else if (nativeArtworkChanged) updateBingoBoardPopup();
     }
 
     private static void drawScaledImage(Graphics2D graphics, BufferedImage image, int x, int y, int width, int height)
@@ -5000,7 +7348,7 @@ public class ParentsGuildPlugin extends Plugin
             }
             prunePluginImageCache(directory);
         }
-        catch (IOException ex)
+        catch (IOException | RuntimeException ex)
         {
             if (config.debug())
             {
@@ -5012,7 +7360,7 @@ public class ParentsGuildPlugin extends Plugin
                 {
                     temporary.deleteIfExists();
                 }
-                catch (IOException ignored)
+                catch (IOException | RuntimeException ignored)
                 {
                     // The failed cache write is non-critical.
                 }
@@ -5110,6 +7458,16 @@ public class ParentsGuildPlugin extends Plugin
     BingoOverlayState getBingoOverlayState()
     {
         return bingoOverlayState;
+    }
+
+    boolean showGameOverlay()
+    {
+        return config.showBingoOverlay();
+    }
+
+    boolean gameOverlayBackground()
+    {
+        return config.gameOverlayBackground();
     }
 
     boolean useDayFirstDates()
@@ -5622,8 +7980,10 @@ public class ParentsGuildPlugin extends Plugin
         private String metricBatchKey;
         private String playerRsn;
         private String tileId;
+        private String visitId;
         private String metricKey;
         private String metricLabel;
+        private String metricSessionId;
         private long gainedValue;
         private long pluginProgressValue;
         private long targetValue;
@@ -5631,6 +7991,29 @@ public class ParentsGuildPlugin extends Plugin
         private long createdAtMillis;
         private long dueAtMillis;
         private boolean inFlight;
+        private boolean attempted;
+
+        PendingXpMetricBatch copy()
+        {
+            final PendingXpMetricBatch copy = new PendingXpMetricBatch();
+            copy.eventId = eventId;
+            copy.metricBatchKey = metricBatchKey;
+            copy.playerRsn = playerRsn;
+            copy.tileId = tileId;
+            copy.visitId = visitId;
+            copy.metricKey = metricKey;
+            copy.metricLabel = metricLabel;
+            copy.metricSessionId = metricSessionId;
+            copy.gainedValue = gainedValue;
+            copy.pluginProgressValue = pluginProgressValue;
+            copy.targetValue = targetValue;
+            copy.capturedAtUtc = capturedAtUtc;
+            copy.createdAtMillis = createdAtMillis;
+            copy.dueAtMillis = dueAtMillis;
+            copy.inFlight = inFlight;
+            copy.attempted = attempted;
+            return copy;
+        }
     }
 
     // State models
@@ -5788,6 +8171,36 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     @Value
+    static class AttendanceMemberState
+    {
+        String rsn;
+        Instant firstSeenAt;
+        Instant lastSeenAt;
+    }
+
+    @Value
+    static class AttendanceSessionState
+    {
+        boolean active;
+        Instant startedAt;
+        Map<String, AttendanceMemberState> membersByRsn;
+
+        static AttendanceSessionState inactive()
+        {
+            return new AttendanceSessionState(false, Instant.EPOCH, Collections.emptyMap());
+        }
+    }
+
+    @Value
+    static class AttendanceSubmission
+    {
+        String eventName;
+        String eventType;
+        String hostedBy;
+        String attendancePaste;
+    }
+
+    @Value
     private static class WomEventsPayload
     {
         String status;
@@ -5833,11 +8246,21 @@ public class ParentsGuildPlugin extends Plugin
         String bingoName;
         String teamName;
         String timeText;
+        List<OverlayTask> tasks;
 
         static BingoOverlayState hidden()
         {
-            return new BingoOverlayState(false, "", "", "");
+            return new BingoOverlayState(false, "", "", "", Collections.emptyList());
         }
+    }
+
+    @Value
+    static class OverlayTask
+    {
+        String label;
+        String progressText;
+        String status;
+        List<String> requirements;
     }
 
     @Value
@@ -5857,8 +8280,11 @@ public class ParentsGuildPlugin extends Plugin
     static class BingoBoardCell
     {
         String tileId;
+        List<String> workerNames;
+        boolean workingByMe;
         String label;
         String tooltipText;
+        String detailsText;
         String progressText;
         boolean completed;
         boolean pending;
@@ -5872,8 +8298,21 @@ public class ParentsGuildPlugin extends Plugin
         int approvedCompletions;
         int pendingCompletions;
         List<BingoBoardItem> multiItems;
-        BufferedImage backgroundImage;
+        @With BufferedImage backgroundImage;
         boolean screenshotProofEnabled;
+        int squareNumber;
+        boolean revealed;
+        String visitId;
+        boolean actionable;
+        boolean chutesLadders;
+        int dropItemId;
+
+        boolean acceptsDrop(int itemId)
+        {
+            return ("drop".equals(tileType) && itemId == dropItemId)
+                || ("multi_item".equals(tileType)
+                    && multiItems.stream().anyMatch(item -> item.getItemId() == itemId));
+        }
     }
 
     @Value
@@ -5898,6 +8337,7 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     @Value
+    @lombok.AllArgsConstructor
     static class BingoBoardState
     {
         boolean visible;
@@ -5906,11 +8346,117 @@ public class ParentsGuildPlugin extends Plugin
         List<String> teamMembers;
         int rowsCount;
         int colsCount;
-        List<List<BingoBoardCell>> grid;
+        @With List<List<BingoBoardCell>> grid;
+        String gameType;
+        @With ChutesLaddersState race;
+        Set<String> additionalProofVisits;
+        List<BingoBoardCell> pendingProofTasks;
+        @With String metricBaselineWarning;
+
+        BingoBoardState(boolean visible, String bingoName, String teamName, List<String> teamMembers,
+            int rowsCount, int colsCount, List<List<BingoBoardCell>> grid, String gameType, ChutesLaddersState race,
+            Set<String> additionalProofVisits, List<BingoBoardCell> pendingProofTasks)
+        {
+            this(visible, bingoName, teamName, teamMembers, rowsCount, colsCount, grid, gameType, race,
+                additionalProofVisits, pendingProofTasks, "");
+        }
+
+        BingoBoardState(boolean visible, String bingoName, String teamName, List<String> teamMembers,
+            int rowsCount, int colsCount, List<List<BingoBoardCell>> grid, String gameType, ChutesLaddersState race)
+        {
+            this(visible, bingoName, teamName, teamMembers, rowsCount, colsCount, grid, gameType, race,
+                Collections.emptySet(), Collections.emptyList());
+        }
+
+        BingoBoardState(boolean visible, String bingoName, String teamName, List<String> teamMembers,
+            int rowsCount, int colsCount, List<List<BingoBoardCell>> grid, String gameType, ChutesLaddersState race,
+            Set<String> additionalProofVisits)
+        {
+            this(visible, bingoName, teamName, teamMembers, rowsCount, colsCount, grid, gameType, race,
+                additionalProofVisits, Collections.emptyList());
+        }
+
+        boolean allowsAdditionalProof(BingoBoardCell cell)
+        {
+            return visible && isChutesLadders() && cell != null && cell.isChutesLadders()
+                && cell.isRevealed() && !cell.isCompleted()
+                && supportsAdditionalProofType(normalizeName(cell.getTileType()), cell.isScreenshotProofEnabled())
+                && additionalProofVisits.contains(cell.getTileId() + "/" + cell.getVisitId());
+        }
+
+        boolean isChutesLadders()
+        {
+            return race != null;
+        }
+
+        String gameLabel()
+        {
+            return isChutesLadders() ? "Snakes & Ladders" : "Bingo";
+        }
+
+        BingoBoardCell currentLanding()
+        {
+            if (race != null)
+            {
+                for (List<BingoBoardCell> row : grid)
+                {
+                    for (BingoBoardCell cell : row)
+                    {
+                        if (cell.isActionable())
+                        {
+                            return cell;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
 
         static BingoBoardState hidden()
         {
-            return new BingoBoardState(false, "", "", new ArrayList<>(), 0, 0, new ArrayList<>());
+            return new BingoBoardState(false, "", "", Collections.emptyList(), 0, 0, Collections.emptyList(),
+                "bingo", null, Collections.emptySet(), Collections.emptyList());
         }
+    }
+
+    @Value
+    static class ChutesLaddersState
+    {
+        int position;
+        String status;
+        String visitId;
+        String currentTileId;
+        int finishPlace;
+        Set<Integer> visitedSquares;
+        List<BoardPiece> pieces;
+        List<BoardConnection> connections;
+
+        String displayStatus()
+        {
+            switch (status)
+            {
+                case "active": return "Active";
+                case "preparing": return "Preparing";
+                case "finished": return finishPlace > 0 ? "Finished #" + finishPlace : "Finished";
+                default: return "Waiting for board";
+            }
+        }
+    }
+
+    @Value
+    static class BoardPiece
+    {
+        String teamId;
+        String teamName;
+        int position;
+        int finishPlace;
+        BufferedImage image;
+    }
+
+    @Value
+    static class BoardConnection
+    {
+        int from;
+        int to;
     }
 }
