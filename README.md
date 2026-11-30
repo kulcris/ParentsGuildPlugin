@@ -23,8 +23,9 @@ Keep up with your clan, take event attendance, and play Bingo or Snakes & Ladder
 ## Get Started
 
 1. Find **ParentsGuild** in RuneLite's Plugin Hub and enable it.
-2. Log into the RuneScape account linked to your clan profile.
-3. Open the plugin's **Profile** tab and select **Connect Discord**. Check your Discord DMs, or the clan bot channel if DMs are unavailable.
+2. In the plugin settings, enter the website URL provided by your clan in **Website base URL**.
+3. Log into the RuneScape account linked to your clan profile.
+4. Open the plugin's **Profile** tab and select **Connect Discord**. Check your Discord DMs, or the clan bot channel if DMs are unavailable.
 
 Approval allows that RuneLite installation to submit attendance for review and sign into your member website account. **Only approve a request if you just clicked Connect Discord in your own RuneLite client. Deny unexpected requests.**
 
