@@ -1,47 +1,74 @@
 # ParentsGuild
 
-RuneLite external plugin for clan website workflows:
-
-- submit screenshot-backed bingo drop claims to the configured clan website
-- show active Wise Old Man group events with in-plugin leaderboards and end-of-event refresh warnings
-- show an in-game bingo overlay for matched active boards
+Keep up with your clan, take event attendance, and play Bingo or Snakes & Ladders without leaving RuneLite.
 
 ## Features
 
-- Configurable clan website base URL; no hard-coded production domain.
-- Roster-matched clan profile, rank, points, announcements, and quick links in the RuneLite sidebar.
-- Upcoming clan events with localized dates/times, status, compact timeline, locations, and Wise Old Man event links.
-- Active Wise Old Man competition cards with leaderboards, player rank, gap to next place, compact `k`/`m` gains, and full-value hover text.
-- Optional Wise Old Man update request when logging out or hopping worlds.
-- Automated Bingo item-drop detection from eligible loot sources.
-- PNG screenshot capture for automatic drop claims and manual tile proof submissions.
-- Chatbox redaction option for Bingo proof screenshots.
-- UTC proof timestamps, idempotent event IDs, item IDs, quantities, source information, and location data submitted with claims.
-- Active Bingo overlay showing game, team, and event timing.
-- In-game Bingo board popup with tile images, backgrounds, completion state, requirements, descriptions, and restrictions.
-- Local XP, kill-count, clue, and supported metric tracking for Bingo metric tiles.
-- Optional Lifetime Loot submissions for supported non-PvP loot.
-- Player-controlled live location sharing with a server-configured cadence.
-- Privacy gate for location sharing: player must be logged in, in clan chat, have Private Chat set to On/Friends, and be outside the Wilderness.
-- Clan chat relay to Discord, including clan guests and clan achievement broadcasts.
-- Discord-to-clan-chat relay with clan-rank icons, configurable Discord message color, duplicate suppression, and no backlog replay after login.
-- Player display preferences for DD/MM/YY dates and 24-hour time.
+- **Clan profile:** your rank and rank icon, points, points tier, next tier, announcements, and quick links.
+- **Connected website links:** open the website or My Profile using your Discord connection. Links still open normally if you are disconnected or sign-in fails.
+- **Personal notifications:** proof approvals and denials, starting-baseline reminders, and upcoming event reminders, with an unread count and read history.
+- **Upcoming events:** countdowns, local start/end times, locations, and a timeline. Request to host an event from the Events tab.
+- **Event attendance:** record nearby active clan members, review when they were seen, copy the list, or submit it for admin approval.
+- **Bingo and Snakes & Ladders:** open your team's board in a separate window, with tile artwork, progress, rules, and task details. Snakes & Ladders also shows routes and team positions.
+- **Screenshot proof:** submit proof from a tile's yellow camera button, with optional chat hiding and upload-status feedback.
+- **Automatic drop tracking:** eligible game drops can submit proof automatically. Local XP, kill-count, clue, and supported metric gains are tracked alongside Wise Old Man progress.
+- **Team coordination:** mark a tile as **Working on This** and see which teammates are working on it, with online/offline indicators when clan-chat presence is available.
+- **Game overlay:** a resizable on-screen label with your game, team, time, and current task. Text wraps to fit, with adjustable font size and an optional background.
+- **Wise Old Man competitions:** leaderboards, your event rank, gains, and gap to the next player. Large values use compact notation; hover to see the full number.
+- **Discord chat relay:** read relayed Discord messages in game and relay clan chat and supported clan announcements to Discord, when enabled for your clan.
+- **Lifetime Loot:** send supported non-PvP loot to the clan's shared loot record.
+- **Live location sharing:** share your location with the clan, with in-game privacy checks and a setting to turn it off.
+- **Display preferences:** choose day-first dates, a 24-hour clock, and the color of relayed Discord messages.
 
-## Plugin Config
+## Get Started
 
-- `Website base URL`
-- `Enable bingo drops`
-- `Show bingo overlay`
-- `Enable bingo metric tracking`
-- `Hide chat in proof screenshots`
-- `Send Lifetime Loot`
-- `Enable WOM event tracking`
-- `Submit WOM refresh on logout`
-- `WOM refresh interval`
-- `WOM warning minutes`
-- `Leaderboard rows`
-- `Use DD/MM/YY dates`
-- `Use 24-hour time`
-- `Discord chat text color`
-- `Share live location`
-- `Debug logging`
+1. Find **ParentsGuild** in RuneLite's Plugin Hub and enable it.
+2. In the plugin settings, set **Website base URL** to `https://parentsguild.com`.
+3. Log into the RuneScape account linked to your clan profile.
+4. Open the plugin's **Profile** tab and select **Connect Discord**. Check your Discord DMs, or the clan bot channel if DMs are unavailable.
+
+Approval allows that RuneLite installation to submit attendance for review and sign into your member website account. **Only approve a request if you just clicked Connect Discord in your own RuneLite client. Deny unexpected requests.**
+
+Once connected, the button turns green and says **Discord Connected**. Website and **My Profile** quick links use that connection automatically. Open **Notifications** to read your updates or mark them as read.
+
+## Clan Games
+
+The **Bingo** or **S&L** tab appears when you are participating in an available game. Open the board to view your team's tasks and progress. Use **Fit Board** to fit the whole board in the window, or **Current Task** to jump to your active task.
+
+- Hover over a tile for its rules. Click it to open the details sidebar.
+- Use **Working on This** to tell your team what you are doing. This does not reserve the tile or stop others contributing. Working markers are not shared with opposing teams.
+- Use the yellow camera button on proof tiles to capture and upload a screenshot. **Hide chat in proof screenshots** controls whether chat is hidden during capture.
+- Yellow means proof is awaiting approval. Green means the tile is completed. Pending XP/KC awaiting Wise Old Man is separate from pending proof.
+- Eligible loot drops are tracked automatically. Double-check that the proof appeared after getting the drop; it can take up to a minute to show. If it did not submit, use the tile's camera button.
+- Use **Refresh / Retry** to refresh board data or retry a timed-out proof when a retry is offered.
+
+### XP and Kill-Count Tasks
+
+Wise Old Man adds and confirms metric progress. Local gains can appear as pending while waiting for WOM to catch up; they are not proof claims needing admin approval.
+
+If a Snakes & Ladders task warns that your starting baseline is missing, **log out, click Update WOM, then log back in after the update**. Each new visit can require a new baseline, even when you return to the same square. Follow the warning before starting that task.
+
+**Refresh / Retry** updates the board. **Update WOM** updates account progress. They do different jobs.
+
+## Events and Attendance
+
+**Upcoming events** shows what is coming up, how long until it starts, and where to meet. **Request to host event** opens the clan's event-request page.
+
+To take attendance:
+
+1. Open **Events > Take Attendance** and click **Start Attendance**.
+2. Keep recording while clan members are visible in your area. The list records when each tracked member was first and last seen. Tracking pauses while you are logged out.
+3. Click **Attendance Running** to stop, then confirm. The roster is kept; use **Resume Attendance** to continue or **Start New Session** to begin again.
+4. Use the clipboard icon at the bottom-right of the list to copy attendance, or choose **Submit Attendance**.
+5. Enter an event name, choose **Social** or **Other**, and check **Hosted by**. It starts with your logged-in RSN and can be edited.
+6. Submit for admin approval. Discord must be connected to submit; the request stays pending until an admin approves it.
+
+## Settings and Privacy
+
+Use **Clan Games** settings for drop/metric tracking and the game overlay. **Competitions** controls WOM leaderboards and optional update requests on logout or world hopping. **Display** controls date, time, and relay-text preferences.
+
+Lifetime Loot is normally sent in batches about every five minutes. Game XP/KC progress goes on the next sync instead of waiting for that batch. Turn off **Send Lifetime Loot** if you do not want to contribute to that record.
+
+Live location is only shared while logged in, in the configured clan chat, with Private Chat set to **On** or **Friends**, and outside the Wilderness. Turn off **Live location** under **Privacy** to stop sharing.
+
+Relayed Discord messages are visible in game only to people using the plugin. Old Discord messages are not replayed when you log in.
