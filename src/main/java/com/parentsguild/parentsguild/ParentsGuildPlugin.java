@@ -65,24 +65,17 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
-import net.runelite.api.Item;
-import net.runelite.api.ItemContainer;
 import net.runelite.api.ItemComposition;
 import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.WorldType;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameTick;
-import net.runelite.api.events.ItemContainerChanged;
-import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.StatChanged;
-import net.runelite.api.events.WidgetClosed;
-import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.clan.ClanChannel;
 import net.runelite.api.WorldEntity;
 import net.runelite.api.WorldView;
-import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.gameval.VarPlayerID;
@@ -100,6 +93,7 @@ import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.LootManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.loottracker.LootReceived;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.DrawManager;
 import net.runelite.client.ui.NavigationButton;
@@ -108,6 +102,7 @@ import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.AsyncBufferedImage;
 import net.runelite.client.util.Filepath;
 import net.runelite.client.util.LinkBrowser;
+import net.runelite.http.api.loottracker.LootRecordType;
 import net.runelite.client.util.Text;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -140,9 +135,6 @@ public class ParentsGuildPlugin extends Plugin
     private static final long DROP_TILE_ELIGIBILITY_CACHE_MILLIS = 10_000L;
     private static final long COMPLETED_DROP_DENY_CACHE_MILLIS = TimeUnit.MINUTES.toMillis(10);
     private static final long WOM_HTTP_TIMEOUT_WARNING_MILLIS = 20_000L;
-    private static final long NPC_INVENTORY_REWARD_WINDOW_MILLIS = TimeUnit.SECONDS.toMillis(12);
-    private static final long BANK_WITHDRAWAL_WINDOW_MILLIS = TimeUnit.SECONDS.toMillis(5);
-    private static final long RECOVERY_INTERACTION_WINDOW_MILLIS = TimeUnit.SECONDS.toMillis(12);
     private static final long LOCATION_SETTINGS_REFRESH_MILLIS = TimeUnit.MINUTES.toMillis(5);
     private static final long LOCATION_HEARTBEAT_MIN_GAP_MILLIS = TimeUnit.SECONDS.toMillis(30);
     private static final int LOCATION_HEARTBEAT_INTERVAL_SECONDS = 180;
@@ -160,45 +152,6 @@ public class ParentsGuildPlugin extends Plugin
     private static final String XP_BATCHES_CONFIG_KEY = "pendingXpMetricBatchesV2";
     private static final String LIFETIME_LOOT_CONFIG_KEY = "pendingLifetimeLootV1";
     private static final long PLUGIN_IMAGE_CACHE_MAX_BYTES = 50L * 1024L * 1024L;
-    private static final Map<Integer, String> BINGO_REWARD_CONTAINER_NAMES = Map.of(
-        InventoryID.TRAWLER_REWARDINV, "Reward chest: Fishing trawler reward",
-        InventoryID.TRAIL_REWARDINV, "Reward chest: Barrows reward",
-        InventoryID.MACRO_CERTER, "Reward chest: Drift net fishing reward",
-        InventoryID.RAIDS_REWARDS, "Reward chest: Chambers of xeric chest",
-        InventoryID.TOB_CHESTS, "Reward chest: Theatre of blood chest",
-        InventoryID.LOOT_INV_ACCESS, "Reward chest: Wilderness loot chest",
-        InventoryID.TOA_CHESTS, "Reward chest: Toa reward chest",
-        InventoryID.PMOON_REWARDINV, "Reward chest: Lunar chest",
-        InventoryID.COLOSSEUM_REWARDS, "Reward chest: Fortis colosseum reward chest"
-    );
-    private static final Set<Integer> RECOVERY_INTERFACE_IDS = Set.of(
-        InterfaceID.GRAVESTONE_RETRIEVAL,
-        InterfaceID.GRAVESTONE_GENERIC,
-        InterfaceID.DEATH_OFFICE
-    );
-    private static final Set<Integer> STORAGE_INTERFACE_IDS = Set.of(
-        InterfaceID.BANKMAIN,
-        InterfaceID.BANKSIDE,
-        InterfaceID.SHARED_BANK,
-        InterfaceID.SHARED_BANK_SIDE,
-        InterfaceID.CLANS_STORAGE_MAIN,
-        InterfaceID.CLANS_STORAGE_SIDE,
-        InterfaceID.POH_COSTUMES,
-        InterfaceID.POH_COSTUMES_SIDE,
-        InterfaceID.RAIDS_STORAGE_PRIVATE,
-        InterfaceID.RAIDS_STORAGE_SHARED,
-        InterfaceID.RAIDS_STORAGE_SIDE,
-        InterfaceID.SEED_VAULT
-    );
-    private static final Set<String> RECOVERY_TARGET_NAMES = Set.of("death", "grave", "gravestone");
-    private static final Set<Integer> BINGO_REWARD_CONTAINER_IDS = new HashSet<>(BINGO_REWARD_CONTAINER_NAMES.keySet());
-    private static final Set<String> INVENTORY_LOOT_CHEST_NAMES = Set.of(
-        "brimstone chest",
-        "crystal chest",
-        "larran's big chest",
-        "larran's small chest"
-    );
-
     @Inject
     private ParentsGuildConfig config;
 
@@ -256,8 +209,6 @@ public class ParentsGuildPlugin extends Plugin
     private final AtomicBoolean attendancePairingPollInFlight = new AtomicBoolean();
     private final Set<String> queuedBoardImageUrls = ConcurrentHashMap.newKeySet();
     private final Map<Integer, Long> completedDropItemDenyCache = new ConcurrentHashMap<>();
-    private final Map<Integer, Map<Integer, Integer>> rewardContainerSnapshots = new ConcurrentHashMap<>();
-    private final Map<Integer, Integer> inventorySnapshot = new LinkedHashMap<>();
     private final Map<Integer, Long> womWarningMarkers = new ConcurrentHashMap<>();
     private final Map<String, Long> metricLocalGains = new ConcurrentHashMap<>();
     private final Map<String, String> metricLocalSessionIds = new ConcurrentHashMap<>();
@@ -288,15 +239,8 @@ public class ParentsGuildPlugin extends Plugin
     private volatile String gameAccount = "";
     private int lastPickpocketLootTick = -1;
     private volatile long gameAccountGeneration;
-    private volatile NpcInventoryRewardInteraction pendingNpcInventoryRewardInteraction;
-    private volatile StorageWithdrawalInteraction pendingStorageWithdrawalInteraction;
-    private volatile RecoveryInteraction pendingRecoveryInteraction;
-    private volatile long clueStashInteractionExpiresAtMillis;
-    private volatile boolean recoveryInterfaceOpen;
-    private volatile boolean storageInterfaceOpen;
     private volatile long lastLocationHeartbeatAtMillis;
     private volatile int locationHeartbeatIntervalSeconds = LOCATION_HEARTBEAT_INTERVAL_SECONDS;
-    private volatile boolean inventorySnapshotInitialized;
     private volatile long clanChatRelayCursor;
     private volatile boolean clanChatRelayCursorInitialized;
     private volatile String clanChatRelayClanName = "";
@@ -660,15 +604,6 @@ public class ParentsGuildPlugin extends Plugin
         lifetimeLootUploadInFlight.set(false);
         queuedBoardImageUrls.clear();
         completedDropItemDenyCache.clear();
-        rewardContainerSnapshots.clear();
-        inventorySnapshot.clear();
-        pendingNpcInventoryRewardInteraction = null;
-        pendingStorageWithdrawalInteraction = null;
-        pendingRecoveryInteraction = null;
-        clueStashInteractionExpiresAtMillis = 0L;
-        recoveryInterfaceOpen = false;
-        storageInterfaceOpen = false;
-        inventorySnapshotInitialized = false;
         womWarningMarkers.clear();
         metricLocalGains.clear();
         metricLocalSessionIds.clear();
@@ -789,15 +724,6 @@ public class ParentsGuildPlugin extends Plugin
         seenSubmissionNotificationIds.clear();
         seenCompletionNotificationIds.clear();
         queuedBoardImageUrls.clear();
-        rewardContainerSnapshots.clear();
-        inventorySnapshot.clear();
-        pendingNpcInventoryRewardInteraction = null;
-        pendingStorageWithdrawalInteraction = null;
-        pendingRecoveryInteraction = null;
-        clueStashInteractionExpiresAtMillis = 0L;
-        recoveryInterfaceOpen = false;
-        storageInterfaceOpen = false;
-        inventorySnapshotInitialized = false;
         womWarningMarkers.clear();
         metricLocalGains.clear();
         metricLocalSessionIds.clear();
@@ -961,13 +887,6 @@ public class ParentsGuildPlugin extends Plugin
 
         if (event.getGameState() == GameState.LOGIN_SCREEN || event.getGameState() == GameState.HOPPING)
         {
-            inventorySnapshot.clear();
-            pendingNpcInventoryRewardInteraction = null;
-            pendingStorageWithdrawalInteraction = null;
-            pendingRecoveryInteraction = null;
-            recoveryInterfaceOpen = false;
-            storageInterfaceOpen = false;
-            inventorySnapshotInitialized = false;
             metricLocalGains.clear();
             metricLocalSessionIds.clear();
             lastSkillXpByMetricKey.clear();
@@ -1686,101 +1605,15 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     @Subscribe
-    public void onMenuOptionClicked(MenuOptionClicked event)
+    public void onLootReceived(LootReceived event)
     {
-        if (event == null)
+        // NPC drops already arrive via ServerNpcLoot. PvP loot keys are reported as events.
+        final String source = cleanText(event.getName());
+        if (event.getType() != LootRecordType.EVENT || source.isEmpty() || "Loot Chest".equalsIgnoreCase(source))
         {
             return;
         }
-
-        final String menuOption = cleanText(Text.removeTags(event.getMenuOption()));
-        final String menuTarget = cleanText(Text.removeTags(event.getMenuTarget()));
-        if (menuOption.toLowerCase(Locale.ROOT).startsWith("withdraw") && !menuTarget.isEmpty())
-        {
-            pendingStorageWithdrawalInteraction = new StorageWithdrawalInteraction(
-                normalizeName(menuTarget),
-                System.currentTimeMillis() + BANK_WITHDRAWAL_WINDOW_MILLIS
-            );
-        }
-
-        final String normalizedMenuOption = normalizeName(menuOption);
-        final String normalizedMenuTarget = normalizeName(menuTarget);
-        final boolean stashInteraction = normalizedMenuTarget.contains("stash") || "uri".equals(normalizedMenuTarget);
-        if (stashInteraction)
-        {
-            captureInventorySnapshot();
-            clueStashInteractionExpiresAtMillis = System.currentTimeMillis() + NPC_INVENTORY_REWARD_WINDOW_MILLIS;
-        }
-        final boolean recoveryInteraction = isDirectRecoveryInteraction(normalizedMenuOption, normalizedMenuTarget)
-            || (recoveryInterfaceOpen && isRecoveryCollectionOption(normalizedMenuOption));
-        if (recoveryInteraction)
-        {
-            captureInventorySnapshot();
-            pendingRecoveryInteraction = new RecoveryInteraction(
-                menuTarget,
-                System.currentTimeMillis() + RECOVERY_INTERACTION_WINDOW_MILLIS
-            );
-        }
-
-        final boolean npcRewardInteraction = "Talk-to".equalsIgnoreCase(menuOption) && !menuTarget.isEmpty();
-        final boolean lootChestInteraction = "Open".equalsIgnoreCase(menuOption)
-            && INVENTORY_LOOT_CHEST_NAMES.contains(normalizeName(menuTarget));
-        if (!recoveryInteraction && !stashInteraction && (npcRewardInteraction || lootChestInteraction))
-        {
-            captureInventorySnapshot();
-            pendingNpcInventoryRewardInteraction = new NpcInventoryRewardInteraction(
-                menuTarget,
-                System.currentTimeMillis() + NPC_INVENTORY_REWARD_WINDOW_MILLIS
-            );
-        }
-    }
-
-    @Subscribe
-    public void onWidgetLoaded(WidgetLoaded event)
-    {
-        final int groupId = event.getGroupId();
-        if (RECOVERY_INTERFACE_IDS.contains(groupId))
-        {
-            recoveryInterfaceOpen = true;
-            pendingRecoveryInteraction = null;
-            captureInventorySnapshot();
-        }
-
-        if (STORAGE_INTERFACE_IDS.contains(groupId))
-        {
-            storageInterfaceOpen = true;
-            captureInventorySnapshot();
-        }
-    }
-
-    @Subscribe
-    public void onWidgetClosed(WidgetClosed event)
-    {
-        if (RECOVERY_INTERFACE_IDS.contains(event.getGroupId()))
-        {
-            recoveryInterfaceOpen = false;
-        }
-        if (STORAGE_INTERFACE_IDS.contains(event.getGroupId()))
-        {
-            storageInterfaceOpen = false;
-        }
-    }
-
-    @Subscribe
-    public void onItemContainerChanged(ItemContainerChanged event)
-    {
-        final int containerId = event.getContainerId();
-        if (containerId == net.runelite.api.InventoryID.INVENTORY.getId())
-        {
-            handleNpcInventoryReward(event.getItemContainer());
-            return;
-        }
-        if (!BINGO_REWARD_CONTAINER_IDS.contains(containerId))
-        {
-            return;
-        }
-
-        handleRewardContainer(containerId, event.getItemContainer());
+        handleLoot(source, event.getItems());
     }
 
     // Login sync
@@ -3456,235 +3289,6 @@ public class ParentsGuildPlugin extends Plugin
         SwingUtilities.invokeLater(this::updateBingoBoardPopup);
     }
 
-    // Drop detection
-
-    private void handleRewardContainer(int containerId, ItemContainer itemContainer)
-    {
-        final Map<Integer, Integer> currentItems = aggregateContainerItems(itemContainer);
-        final Map<Integer, Integer> previousItems = rewardContainerSnapshots.get(containerId);
-        if (currentItems.isEmpty())
-        {
-            rewardContainerSnapshots.remove(containerId);
-            return;
-        }
-
-        rewardContainerSnapshots.put(containerId, currentItems);
-
-        final List<ItemStack> gainedItems = new ArrayList<>();
-        for (Map.Entry<Integer, Integer> entry : currentItems.entrySet())
-        {
-            final int itemId = entry.getKey();
-            final int quantity = entry.getValue();
-            final int previousQuantity = previousItems == null ? 0 : previousItems.getOrDefault(itemId, 0);
-            final int gainedQuantity = quantity - previousQuantity;
-            if (gainedQuantity > 0)
-            {
-                gainedItems.add(new ItemStack(itemId, gainedQuantity));
-            }
-        }
-
-        if (!gainedItems.isEmpty())
-        {
-            handleLoot(rewardContainerSourceName(containerId), gainedItems);
-        }
-    }
-
-    private void handleNpcInventoryReward(ItemContainer itemContainer)
-    {
-        final Map<Integer, Integer> currentItems = aggregateContainerItems(itemContainer);
-        if (!inventorySnapshotInitialized)
-        {
-            inventorySnapshot.putAll(currentItems);
-            inventorySnapshotInitialized = true;
-            return;
-        }
-
-        final NpcInventoryRewardInteraction interaction = pendingNpcInventoryRewardInteraction;
-        final boolean npcRewardWindowActive = interaction != null && interaction.getExpiresAtMillis() >= System.currentTimeMillis();
-        if (interaction != null && !npcRewardWindowActive)
-        {
-            pendingNpcInventoryRewardInteraction = null;
-        }
-        final StorageWithdrawalInteraction storageWithdrawal = pendingStorageWithdrawalInteraction;
-        if (storageWithdrawal != null && storageWithdrawal.getExpiresAtMillis() < System.currentTimeMillis())
-        {
-            pendingStorageWithdrawalInteraction = null;
-        }
-
-        final boolean recoveryActive = isRecoveryActive();
-        if (recoveryActive)
-        {
-            debugLog("Skipping inventory gains from death recovery: {}", recoverySourceName());
-            pendingRecoveryInteraction = null;
-            inventorySnapshot.clear();
-            inventorySnapshot.putAll(currentItems);
-            return;
-        }
-
-        if (storageInterfaceOpen)
-        {
-            debugLog("Skipping inventory gains from storage withdrawal");
-            inventorySnapshot.clear();
-            inventorySnapshot.putAll(currentItems);
-            return;
-        }
-        if (clueStashInteractionExpiresAtMillis >= System.currentTimeMillis())
-        {
-            debugLog("Skipping inventory gains from stash interaction");
-            inventorySnapshot.clear();
-            inventorySnapshot.putAll(currentItems);
-            return;
-        }
-        clueStashInteractionExpiresAtMillis = 0L;
-
-        final List<ItemStack> gainedItems = new ArrayList<>();
-        for (Map.Entry<Integer, Integer> entry : currentItems.entrySet())
-        {
-            final int gainedQuantity = entry.getValue() - inventorySnapshot.getOrDefault(entry.getKey(), 0);
-            if (gainedQuantity > 0 && isUntradeableItem(entry.getKey()) && !isPendingStorageWithdrawal(entry.getKey()))
-            {
-                gainedItems.add(new ItemStack(entry.getKey(), gainedQuantity));
-            }
-        }
-        if (!gainedItems.isEmpty())
-        {
-            handleLoot(
-                npcRewardWindowActive ? "NPC reward: " + interaction.getNpcName() : "Untradable inventory reward",
-                gainedItems
-            );
-        }
-
-        inventorySnapshot.clear();
-        inventorySnapshot.putAll(currentItems);
-    }
-
-    private boolean isUntradeableItem(int itemId)
-    {
-        try
-        {
-            final ItemComposition item = itemManager.getItemComposition(canonicalItemId(itemId));
-            return item != null && !item.isTradeable();
-        }
-        catch (RuntimeException ex)
-        {
-            debugLog("Could not determine whether item {} is tradable: {}", itemId, ex.getMessage());
-            return false;
-        }
-    }
-
-    private boolean isPendingStorageWithdrawal(int itemId)
-    {
-        final StorageWithdrawalInteraction withdrawal = pendingStorageWithdrawalInteraction;
-        if (withdrawal == null || withdrawal.getExpiresAtMillis() < System.currentTimeMillis())
-        {
-            pendingStorageWithdrawalInteraction = null;
-            return false;
-        }
-
-        try
-        {
-            final ItemComposition item = itemManager.getItemComposition(canonicalItemId(itemId));
-            final String itemName = normalizeName(item != null ? item.getName() : "");
-            if (!withdrawal.getItemName().equals(itemName))
-            {
-                return false;
-            }
-            pendingStorageWithdrawalInteraction = null;
-            debugLog("Skipping untradable storage withdrawal for {}", item != null ? item.getName() : itemId);
-            return true;
-        }
-        catch (RuntimeException ex)
-        {
-            debugLog("Could not match storage withdrawal for item {}: {}", itemId, ex.getMessage());
-            return false;
-        }
-    }
-
-    private boolean isRecoveryActive()
-    {
-        if (recoveryInterfaceOpen)
-        {
-            return true;
-        }
-
-        final RecoveryInteraction recovery = pendingRecoveryInteraction;
-        if (recovery == null)
-        {
-            return false;
-        }
-        if (recovery.getExpiresAtMillis() >= System.currentTimeMillis())
-        {
-            return true;
-        }
-
-        pendingRecoveryInteraction = null;
-        return false;
-    }
-
-    private boolean isDirectRecoveryInteraction(String menuOption, String menuTarget)
-    {
-        if (!RECOVERY_TARGET_NAMES.contains(menuTarget))
-        {
-            return false;
-        }
-
-        if ("death".equals(menuTarget))
-        {
-            return "talk-to".equals(menuOption);
-        }
-
-        return "open".equals(menuOption)
-            || "collect".equals(menuOption)
-            || "retrieve".equals(menuOption)
-            || "claim".equals(menuOption);
-    }
-
-    private boolean isRecoveryCollectionOption(String menuOption)
-    {
-        return menuOption.startsWith("take")
-            || "collect".equals(menuOption)
-            || "retrieve".equals(menuOption)
-            || "claim".equals(menuOption);
-    }
-
-    private String recoverySourceName()
-    {
-        final RecoveryInteraction recovery = pendingRecoveryInteraction;
-        return recovery != null ? recovery.getSourceName() : "recovery interface";
-    }
-
-    private void captureInventorySnapshot()
-    {
-        inventorySnapshot.clear();
-        inventorySnapshot.putAll(aggregateContainerItems(client.getItemContainer(net.runelite.api.InventoryID.INVENTORY.getId())));
-        inventorySnapshotInitialized = true;
-    }
-
-    private static Map<Integer, Integer> aggregateContainerItems(ItemContainer itemContainer)
-    {
-        final Map<Integer, Integer> items = new LinkedHashMap<>();
-        if (itemContainer == null || itemContainer.getItems() == null)
-        {
-            return items;
-        }
-
-        for (Item item : itemContainer.getItems())
-        {
-            if (item == null || item.getId() <= 0 || item.getQuantity() <= 0)
-            {
-                continue;
-            }
-
-            items.merge(item.getId(), item.getQuantity(), Integer::sum);
-        }
-        return items;
-    }
-
-    private static String rewardContainerSourceName(int containerId)
-    {
-        return BINGO_REWARD_CONTAINER_NAMES.getOrDefault(containerId, "Reward chest");
-    }
-
     private void pushPanelState()
     {
         final ParentsGuildPanel panel = womPanel;
@@ -4686,7 +4290,13 @@ public class ParentsGuildPlugin extends Plugin
                         && queued.getDrop() != null && queued.getDrop().getLocation() != null
                         && !cleanText(queued.getDrop().getEventId()).isEmpty() && queued.getDrop().getQuantity() > 0)
                     {
-                        lifetimeLootQueue.add(queued);
+                        // Do not resend inventory guesses left in the previous version's queue.
+                        final String source = cleanText(queued.getSourceName()).toLowerCase(Locale.ROOT);
+                        if (!source.startsWith("npc reward:") && !source.contains("inventory reward")
+                            && !source.equals("reward chest: wilderness loot chest"))
+                        {
+                            lifetimeLootQueue.add(queued);
+                        }
                     }
                 }
             }
@@ -6837,7 +6447,7 @@ public class ParentsGuildPlugin extends Plugin
 
         if ("multi_item".equals(normalizeName(jsonString(tile, "tileType"))))
         {
-            return multiItemTileImage(tile);
+            return multiItemTileImage(endpoint, tile);
         }
 
         if ("multi_metric".equals(normalizeName(jsonString(tile, "tileType"))))
@@ -6845,28 +6455,34 @@ public class ParentsGuildPlugin extends Plugin
             return multiMetricTileImage(endpoint, tile);
         }
 
-        int itemId = jsonInt(tile, "dropItemId");
-        if (itemId > 0)
-        {
-            try
-            {
-                final AsyncBufferedImage image = itemManager.getImage(itemId);
-                observeBoardItemImage(image);
-                return image;
-            }
-            catch (RuntimeException ex)
-            {
-                debugLog("RuneLite item image failed for item {}: {}", itemId, ex.getMessage());
-            }
-            return null;
-        }
-
         final String metricKey = cleanText(jsonString(tile, "metricKey"));
         if ("metric".equals(normalizeName(jsonString(tile, "tileType"))))
         {
             return loadBoardTileImage(boardMetricIconUrl(endpoint, metricKey));
         }
-        return null;
+        return boardItemImage(endpoint, jsonInt(tile, "dropItemId"));
+    }
+
+    private BufferedImage boardItemImage(String endpoint, int itemId)
+    {
+        if (itemId <= 0) return null;
+        final String url = configuredWebsiteApiUrl(endpoint,
+            "/api/bingo-icon.php?itemId=" + itemId + "&v=osrsclans-v1&format=png");
+        final BufferedImage artwork = loadBoardTileImage(url);
+        if (artwork != null) return artwork;
+
+        // Keep a native icon visible while the website image loads or if it fails.
+        try
+        {
+            final AsyncBufferedImage image = itemManager.getImage(itemId);
+            if (image != null) observeBoardItemImage(image);
+            return image;
+        }
+        catch (RuntimeException ex)
+        {
+            debugLog("RuneLite item image failed for item {}: {}", itemId, ex.getMessage());
+            return null;
+        }
     }
 
     private String boardMetricIconUrl(String endpoint, String metricKey)
@@ -6965,15 +6581,15 @@ public class ParentsGuildPlugin extends Plugin
         return diskImage;
     }
 
-    private BufferedImage multiItemTileImage(JsonObject tile)
+    private BufferedImage multiItemTileImage(String endpoint, JsonObject tile)
     {
         synchronized (composedItemImages)
         {
-            return composeMultiItemTileImage(tile);
+            return composeMultiItemTileImage(endpoint, tile);
         }
     }
 
-    private BufferedImage composeMultiItemTileImage(JsonObject tile)
+    private BufferedImage composeMultiItemTileImage(String endpoint, JsonObject tile)
     {
         final List<BufferedImage> images = new ArrayList<>();
         for (JsonElement itemElement : jsonArray(tile, "multiItems"))
@@ -6987,23 +6603,10 @@ public class ParentsGuildPlugin extends Plugin
             {
                 continue;
             }
-            final int itemId = jsonInt(item, "itemId");
-            if (itemId <= 0)
+            final BufferedImage image = boardItemImage(endpoint, jsonInt(item, "itemId"));
+            if (image != null)
             {
-                continue;
-            }
-            try
-            {
-                final AsyncBufferedImage image = itemManager.getImage(itemId);
-                if (image != null)
-                {
-                    images.add(image);
-                    observeBoardItemImage(image);
-                }
-            }
-            catch (RuntimeException ex)
-            {
-                debugLog("RuneLite item image failed for multi item {}: {}", itemId, ex.getMessage());
+                images.add(image);
             }
             if (images.size() >= 4)
             {
@@ -7023,14 +6626,15 @@ public class ParentsGuildPlugin extends Plugin
         final List<BufferedImage> imageKey = new ArrayList<>(images);
         final BufferedImage cached = composedItemImages.get(imageKey);
         if (cached != null) return cached;
-        final int canvasSize = 96;
+        final int renderScale = 3;
+        final int canvasSize = 96 * renderScale;
         final int slotSize = images.size() <= 2 ? 58 : 44;
         final BufferedImage combined = new BufferedImage(canvasSize, canvasSize, BufferedImage.TYPE_INT_ARGB);
         final Graphics2D graphics = combined.createGraphics();
         try
         {
-            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-            graphics.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
+            graphics.scale(renderScale, renderScale);
+            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             for (int index = 0; index < images.size(); index++)
             {
                 final BufferedImage image = images.get(index);
@@ -8313,27 +7917,6 @@ public class ParentsGuildPlugin extends Plugin
                 || ("multi_item".equals(tileType)
                     && multiItems.stream().anyMatch(item -> item.getItemId() == itemId));
         }
-    }
-
-    @Value
-    static class NpcInventoryRewardInteraction
-    {
-        String npcName;
-        long expiresAtMillis;
-    }
-
-    @Value
-    static class StorageWithdrawalInteraction
-    {
-        String itemName;
-        long expiresAtMillis;
-    }
-
-    @Value
-    static class RecoveryInteraction
-    {
-        String sourceName;
-        long expiresAtMillis;
     }
 
     @Value

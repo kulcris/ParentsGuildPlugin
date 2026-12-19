@@ -39,7 +39,8 @@ The **Bingo** or **S&L** tab appears when you are participating in an available 
 - Use **Working on This** to tell your team what you are doing. This does not reserve the tile or stop others contributing. Working markers are not shared with opposing teams.
 - Use the yellow camera button on proof tiles to capture and upload a screenshot. **Hide chat in proof screenshots** controls whether chat is hidden during capture.
 - Yellow means proof is awaiting approval. Green means the tile is completed. Pending XP/KC awaiting Wise Old Man is separate from pending proof.
-- Eligible loot drops are tracked automatically. Double-check that the proof appeared after getting the drop; it can take up to a minute to show. If it did not submit, use the tile's camera button.
+- NPC drops are tracked automatically. Keep RuneLite's **Loot Tracker** enabled for supported rewards such as raids, Barrows and clue caskets. Bingo and Lifetime Loot no longer treat items entering your inventory as drops.
+- Check that your proof appears within a minute. If RuneLite doesn't report the reward or the proof is missing, use the tile's camera button.
 - Use **Refresh / Retry** to refresh board data or retry a timed-out proof when a retry is offered.
 
 ### XP and Kill-Count Tasks
@@ -72,3 +73,12 @@ Lifetime Loot is normally sent in batches about every five minutes. Game XP/KC p
 Live location is only shared while logged in, in the configured clan chat, with Private Chat set to **On** or **Friends**, and outside the Wilderness. Turn off **Live location** under **Privacy** to stop sharing.
 
 Relayed Discord messages are visible in game only to people using the plugin. Old Discord messages are not replayed when you log in.
+
+## Changelog
+
+### Loot tracking and board artwork
+
+- **Fewer false proofs:** Bingo, Snakes & Ladders and Lifetime Loot no longer count an item just because it appeared in your inventory. Withdrawing gear, unequipping it or reclaiming it no longer triggers an inventory-based submission. Old inventory-only entries waiting to upload are skipped.
+- **Automatic rewards:** NPC drops still work without RuneLite's Loot Tracker. Enable **Loot Tracker** for supported raid, chest and clue rewards. NPC drops are counted through one source only, and PvP loot keys are excluded. Use the yellow camera button if a reward isn't tracked.
+- **Sharper artwork:** Single-item and multi-item tiles now use high-resolution website images. The plugin caches them between sessions and shows RuneLite icons while they load or if they're unavailable.
+- **Correct metric icons:** Changing an item tile to a skill or boss task now shows the metric icon instead of the previous item.
