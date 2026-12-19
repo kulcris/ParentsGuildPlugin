@@ -201,7 +201,7 @@ class ParentsGuildPanel extends PluginPanel
     void updateState(ParentsGuildPlugin.WomPanelState state)
     {
         latestState = state;
-        final String feedbackText = plugin.uiFeedback();
+        final String feedbackText = plugin.sidebarFeedback();
         if (!Objects.equals(uiFeedbackSnapshot, feedbackText))
         {
             uiFeedbackSnapshot = feedbackText;

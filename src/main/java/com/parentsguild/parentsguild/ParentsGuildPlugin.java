@@ -84,6 +84,7 @@ import net.runelite.client.config.ConfigManager;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.PluginChanged;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.events.ServerNpcLoot;
@@ -93,7 +94,9 @@ import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.LootManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.loottracker.LootReceived;
+import net.runelite.client.plugins.loottracker.LootTrackerPlugin;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.DrawManager;
 import net.runelite.client.ui.NavigationButton;
@@ -154,6 +157,11 @@ public class ParentsGuildPlugin extends Plugin
     private static final long PLUGIN_IMAGE_CACHE_MAX_BYTES = 50L * 1024L * 1024L;
     @Inject
     private ParentsGuildConfig config;
+
+    @Inject
+    private PluginManager pluginManager;
+
+    private volatile boolean lootTrackerActive;
 
     @Inject
     private ConfigManager configManager;
@@ -306,6 +314,18 @@ public class ParentsGuildPlugin extends Plugin
         return (womBoardUpdateInFlight.get() ? "WOM account progress: update in progress\n" : "")
             + (gameAccount.isEmpty() && !offlineWomPlayerRsn.isEmpty() ? "Logged out: " + offlineWomPlayerRsn + " (read-only board)\n" : "")
             + sync + (proofReceipt.isEmpty() ? "" : "\nProof: " + proofReceipt);
+    }
+
+    String sidebarFeedback()
+    {
+        final String feedback = uiFeedback();
+        if (!feedback.isEmpty() || lootTrackerActive || config == null
+            || (!config.enableBingoDrops() && !config.enableLifetimeLoot())
+            || resolveEndpointBase(config.websiteBaseUrl()).isEmpty())
+        {
+            return feedback;
+        }
+        return "Enable RuneLite's Loot Tracker for raid, chest and clue rewards. NPC drops still work.";
     }
 
     String uiFeedback()
@@ -671,6 +691,8 @@ public class ParentsGuildPlugin extends Plugin
         SwingUtilities.invokeLater(() -> {
             if (womExecutor == executor)
             {
+                lootTrackerActive = pluginManager.getPlugins().stream()
+                    .anyMatch(plugin -> plugin instanceof LootTrackerPlugin && pluginManager.isPluginActive(plugin));
                 womPanel = new ParentsGuildPanel(this);
                 womNavigationButton = buildNavigationButton();
                 clientToolbar.addNavigation(womNavigationButton);
@@ -836,6 +858,16 @@ public class ParentsGuildPlugin extends Plugin
     // RuneLite event hooks
 
     @Subscribe
+    public void onPluginChanged(PluginChanged event)
+    {
+        if (event.getPlugin() instanceof LootTrackerPlugin)
+        {
+            lootTrackerActive = event.isLoaded();
+            pushPanelState();
+        }
+    }
+
+    @Subscribe
     public void onConfigChanged(ConfigChanged event)
     {
         if (!"parentsguild".equals(event.getGroup()) || XP_BATCHES_CONFIG_KEY.equals(event.getKey())
@@ -849,6 +881,11 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
         if ("websiteBaseUrl".equals(event.getKey())) setGameAccount("");
+        if ("websiteBaseUrl".equals(event.getKey()) || "enableBingoDrops".equals(event.getKey())
+            || "enableLifetimeLoot".equals(event.getKey()))
+        {
+            pushPanelState();
+        }
 
         if (pluginSyncMode == PluginSyncMode.LEGACY)
         {
@@ -1601,7 +1638,7 @@ public class ParentsGuildPlugin extends Plugin
         {
             return;
         }
-        handleLoot(npcName, event.getItems());
+        handleLoot(event, npcName, event.getItems());
     }
 
     @Subscribe
@@ -1613,7 +1650,7 @@ public class ParentsGuildPlugin extends Plugin
         {
             return;
         }
-        handleLoot(source, event.getItems());
+        handleLoot(event, source, event.getItems());
     }
 
     // Login sync
@@ -3756,7 +3793,22 @@ public class ParentsGuildPlugin extends Plugin
         });
     }
 
-    private void handleLoot(String sourceName, Collection<ItemStack> items)
+    Map<Integer, Integer> lootQuantities(Collection<ItemStack> items)
+    {
+        final Map<Integer, Integer> quantities = new LinkedHashMap<>();
+        for (ItemStack item : items)
+        {
+            if (item == null || item.getId() <= 0 || item.getQuantity() <= 0) continue;
+            final int id = canonicalItemId(item.getId());
+            if (id > 0)
+            {
+                quantities.merge(id, item.getQuantity(), (a, b) -> (int) Math.min(Integer.MAX_VALUE, (long) a + b));
+            }
+        }
+        return quantities;
+    }
+
+    private void handleLoot(Object event, String sourceName, Collection<ItemStack> items)
     {
         final boolean bingoDropsEnabled = config.enableBingoDrops();
         final boolean lifetimeLootEnabled = config.enableLifetimeLoot();
@@ -3795,18 +3847,13 @@ public class ParentsGuildPlugin extends Plugin
 
         purgeExpiredRecentDropEvents();
         final List<PendingDrop> drops = new ArrayList<>();
-        for (ItemStack item : items)
+        final String capturedAtUtc = CAPTURED_AT_FORMAT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+        // Distinguish separate kills in the same second, even for identical loot.
+        final int rewardId = System.identityHashCode(event);
+        for (Map.Entry<Integer, Integer> entry : lootQuantities(items).entrySet())
         {
-            if (item == null || item.getId() <= 0 || item.getQuantity() <= 0)
-            {
-                continue;
-            }
-
-            final int canonicalItemId = canonicalItemId(item.getId());
-            if (canonicalItemId <= 0)
-            {
-                continue;
-            }
+            final int canonicalItemId = entry.getKey();
+            final int quantity = entry.getValue();
 
             final ItemComposition composition = itemManager.getItemComposition(canonicalItemId);
             final String itemName = cleanText(composition != null ? composition.getName() : "");
@@ -3815,8 +3862,7 @@ public class ParentsGuildPlugin extends Plugin
                 continue;
             }
 
-            final String capturedAtUtc = CAPTURED_AT_FORMAT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS));
-            final String eventId = buildEventId(cleanedSourceName, playerRsn, canonicalItemId, item.getQuantity(), capturedAtUtc);
+            final String eventId = buildEventId(cleanedSourceName, playerRsn, canonicalItemId, quantity, capturedAtUtc, rewardId);
             if (recentDropEventIds.putIfAbsent(eventId, System.currentTimeMillis()) != null)
             {
                 debugLog("Skipping duplicate in-memory loot event {} for {}", eventId, itemName);
@@ -3824,7 +3870,7 @@ public class ParentsGuildPlugin extends Plugin
             }
 
             final long unitValue = Math.max(0L, itemManager.getItemPrice(canonicalItemId));
-            drops.add(new PendingDrop(eventId, canonicalItemId, item.getQuantity(), itemName, unitValue, capturedAtUtc, captureDropLocation(localPlayer)));
+            drops.add(new PendingDrop(eventId, canonicalItemId, quantity, itemName, unitValue, capturedAtUtc, captureDropLocation(localPlayer)));
         }
 
         if (drops.isEmpty())
@@ -6608,57 +6654,14 @@ public class ParentsGuildPlugin extends Plugin
             {
                 images.add(image);
             }
-            if (images.size() >= 4)
+            if (images.size() >= 9)
             {
                 break;
             }
         }
 
-        if (images.isEmpty())
-        {
-            return null;
-        }
-        if (images.size() == 1)
-        {
-            return images.get(0);
-        }
-
-        final List<BufferedImage> imageKey = new ArrayList<>(images);
-        final BufferedImage cached = composedItemImages.get(imageKey);
-        if (cached != null) return cached;
-        final int renderScale = 3;
-        final int canvasSize = 96 * renderScale;
-        final int slotSize = images.size() <= 2 ? 58 : 44;
-        final BufferedImage combined = new BufferedImage(canvasSize, canvasSize, BufferedImage.TYPE_INT_ARGB);
-        final Graphics2D graphics = combined.createGraphics();
-        try
-        {
-            graphics.scale(renderScale, renderScale);
-            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            for (int index = 0; index < images.size(); index++)
-            {
-                final BufferedImage image = images.get(index);
-                final int slotX;
-                final int slotY;
-                if (images.size() == 2)
-                {
-                    slotX = index == 0 ? 8 : 40;
-                    slotY = index == 0 ? 22 : 34;
-                }
-                else
-                {
-                    slotX = 8 + (index % 2) * 40;
-                    slotY = 8 + (index / 2) * 40;
-                }
-                drawScaledImage(graphics, image, slotX, slotY, slotSize, slotSize);
-            }
-        }
-        finally
-        {
-            graphics.dispose();
-        }
-        composedItemImages.put(imageKey, combined);
-        return combined;
+        if (images.size() <= 1) return composeBingoTileImages(images);
+        return composedItemImages.computeIfAbsent(new ArrayList<>(images), ParentsGuildPlugin::composeBingoTileImages);
     }
 
     private BufferedImage multiMetricTileImage(String endpoint, JsonObject tile)
@@ -6693,9 +6696,9 @@ public class ParentsGuildPlugin extends Plugin
         }
 
         final int imageCount = Math.min(9, images.size());
-        final int columns = imageCount <= 2 ? 2 : (imageCount <= 4 ? 2 : 3);
+        final int columns = imageCount <= 4 ? 2 : 3;
         final int rows = (int) Math.ceil(imageCount / (double) columns);
-        final int cellSize = 48;
+        final int cellSize = 288 / columns;
         final int canvasWidth = columns * cellSize;
         final int canvasHeight = rows * cellSize;
         final int cellWidth = canvasWidth / columns;
@@ -6704,8 +6707,7 @@ public class ParentsGuildPlugin extends Plugin
         final Graphics2D graphics = combined.createGraphics();
         try
         {
-            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-            graphics.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_SPEED);
+            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             for (int index = 0; index < imageCount; index++)
             {
                 final int row = index / columns;
@@ -7170,14 +7172,15 @@ public class ParentsGuildPlugin extends Plugin
         }
     }
 
-    private static String buildEventId(String sourceName, String playerRsn, int itemId, int quantity, String capturedAtUtc)
+    private static String buildEventId(String sourceName, String playerRsn, int itemId, int quantity, String capturedAtUtc, int rewardId)
     {
         final String eventKey = String.join("|",
             sourceName.toLowerCase(Locale.US),
             playerRsn.toLowerCase(Locale.US),
             Integer.toString(itemId),
             Integer.toString(quantity),
-            capturedAtUtc
+            capturedAtUtc,
+            Integer.toString(rewardId)
         );
         return sha1(eventKey);
     }

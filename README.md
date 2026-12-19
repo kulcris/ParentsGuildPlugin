@@ -76,6 +76,12 @@ Relayed Discord messages are visible in game only to people using the plugin. Ol
 
 ## Changelog
 
+### Reward counts and larger item grids
+
+- Matching stacks in one reward now count toward the full quantity in Clan Games and Lifetime Loot. Separate drops in the same second also count independently.
+- The sidebar warns you when automatic loot tracking is configured but RuneLite's Loot Tracker is off. The warning clears when you enable it. NPC drops still work without it.
+- Multi-item tiles now show up to nine icons. Five or six items fit in two rows, and seven to nine use three rows.
+
 ### Loot tracking and board artwork
 
 - **Fewer false proofs:** Bingo, Snakes & Ladders and Lifetime Loot no longer count an item just because it appeared in your inventory. Withdrawing gear, unequipping it or reclaiming it no longer triggers an inventory-based submission. Old inventory-only entries waiting to upload are skipped.
