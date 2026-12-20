@@ -216,6 +216,7 @@ public class ParentsGuildPlugin extends Plugin
     private final AtomicBoolean lifetimeLootUploadInFlight = new AtomicBoolean();
     private final AtomicBoolean attendancePairingPollInFlight = new AtomicBoolean();
     private final Set<String> queuedBoardImageUrls = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> boardImageRetryAfter = new ConcurrentHashMap<>();
     private final Map<Integer, Long> completedDropItemDenyCache = new ConcurrentHashMap<>();
     private final Map<Integer, Long> womWarningMarkers = new ConcurrentHashMap<>();
     private final Map<String, Long> metricLocalGains = new ConcurrentHashMap<>();
@@ -623,6 +624,7 @@ public class ParentsGuildPlugin extends Plugin
         xpCheckpointStopping = false;
         lifetimeLootUploadInFlight.set(false);
         queuedBoardImageUrls.clear();
+        boardImageRetryAfter.clear();
         completedDropItemDenyCache.clear();
         womWarningMarkers.clear();
         metricLocalGains.clear();
@@ -746,6 +748,7 @@ public class ParentsGuildPlugin extends Plugin
         seenSubmissionNotificationIds.clear();
         seenCompletionNotificationIds.clear();
         queuedBoardImageUrls.clear();
+        boardImageRetryAfter.clear();
         womWarningMarkers.clear();
         metricLocalGains.clear();
         metricLocalSessionIds.clear();
@@ -3886,6 +3889,8 @@ public class ParentsGuildPlugin extends Plugin
         }
 
         final BingoBoardState boardAtDrop = bingoBoardState;
+        final long generation = gameAccountGeneration;
+        final String scope = jsonString(bingoBoardArtworkPayload, "dropRetryScope");
         final BingoBoardCell landingAtDrop = boardAtDrop.currentLanding();
         womExecutor.execute(() -> {
             final List<PendingDrop> bingoDrops = new ArrayList<>();
@@ -3911,7 +3916,7 @@ public class ParentsGuildPlugin extends Plugin
             }
             if (!bingoDrops.isEmpty())
             {
-                submitEligibleDropScreenshots(bingoEndpoint, playerRsn, cleanedSourceName, bingoDrops, landingAtDrop);
+                submitEligibleDropScreenshots(bingoEndpoint, playerRsn, cleanedSourceName, bingoDrops, landingAtDrop, generation, scope);
             }
             if (lifetimeLootEnabled)
             {
@@ -3943,7 +3948,7 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     private void submitEligibleDropScreenshots(String dropEndpoint, String playerRsn, String sourceName, List<PendingDrop> drops,
-        BingoBoardCell landing)
+        BingoBoardCell landing, long generation, String scope)
     {
         if (drops.isEmpty())
         {
@@ -3951,11 +3956,15 @@ public class ParentsGuildPlugin extends Plugin
             return;
         }
 
+        if (!dropContextCurrent(playerRsn, generation, scope)) return;
+        final String label = drops.size() == 1 ? drops.get(0).getItemName() : drops.size() + " matching drops";
+        showUiFeedback("Detected " + label + ". Uploading proof...");
         requestPrivacyAwareScreenshot((Image image) -> {
             try
             {
                 if (image == null)
                 {
+                    showUiFeedback("No screenshot for " + label + ". Use the tile camera.");
                     log.warn("RuneLite did not supply a frame for bingo drop capture.");
                     return;
                 }
@@ -3963,11 +3972,12 @@ public class ParentsGuildPlugin extends Plugin
                 final byte[] screenshotBytes = toPngBytes(image);
                 for (PendingDrop drop : drops)
                 {
-                    submitDrop(dropEndpoint, playerRsn, sourceName, drop, screenshotBytes, landing);
+                    submitDrop(dropEndpoint, playerRsn, sourceName, drop, screenshotBytes, landing, generation, scope);
                 }
             }
             catch (IOException ex)
             {
+                showUiFeedback("Screenshot failed for " + label + ". Use the tile camera.");
                 log.warn("Failed to encode bingo drop screenshot", ex);
             }
         });
@@ -4214,7 +4224,7 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     private void submitDrop(String endpoint, String playerRsn, String sourceName, PendingDrop drop, byte[] screenshotBytes,
-        BingoBoardCell landing)
+        BingoBoardCell landing, long generation, String scope)
     {
         if (landing != null ? !canSubmitToTile(landing, playerRsn)
             : !isGameAccount(playerRsn) || !bingoBoardState.isVisible() || bingoBoardState.isChutesLadders())
@@ -4224,6 +4234,7 @@ public class ParentsGuildPlugin extends Plugin
         final MultipartBody.Builder body = new MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("source", "runelite_plugin")
+            .addFormDataPart("dropRetryScope", scope)
             .addFormDataPart("eventId", drop.getEventId())
             .addFormDataPart("playerRsn", playerRsn)
             .addFormDataPart("itemId", Integer.toString(drop.getItemId()))
@@ -4248,52 +4259,88 @@ public class ParentsGuildPlugin extends Plugin
             .post(body.build())
             .build();
 
+        uploadDrop(request, playerRsn, drop, generation, scope, 0);
+    }
+
+    private boolean dropContextCurrent(String playerRsn, long generation, String scope)
+    {
+        return generation == gameAccountGeneration && isGameAccount(playerRsn) && config.enableBingoDrops()
+            && bingoBoardState.isVisible() && scope.equals(jsonString(bingoBoardArtworkPayload, "dropRetryScope"));
+    }
+
+    private void uploadDrop(Request request, String playerRsn, PendingDrop drop, long generation, String scope, int attempt)
+    {
+        if (!dropContextCurrent(playerRsn, generation, scope)) return;
         okHttpClient.newCall(request).enqueue(new Callback()
         {
-            @Override
-            public void onFailure(Call call, IOException e)
+            private void retry()
             {
-                log.warn("Bingo drop submission failed", e);
+                if (!dropContextCurrent(playerRsn, generation, scope)) return;
+                final ScheduledExecutorService executor = womExecutor;
+                // Only updated servers advertise scoped, idempotent automatic drops.
+                if (attempt < 2 && !scope.isEmpty() && executor != null && !executor.isShutdown())
+                {
+                    try
+                    {
+                        // Reuse the immutable multipart request, including PNG, timestamp, visit and event ID.
+                        executor.schedule(() -> uploadDrop(request, playerRsn, drop, generation, scope, attempt + 1),
+                            attempt == 0 ? 3 : 12, TimeUnit.SECONDS);
+                        showUiFeedback("Retrying proof for " + drop.getItemName() + "...");
+                        return;
+                    }
+                    catch (java.util.concurrent.RejectedExecutionException ignored) { return; }
+                }
+                showUiFeedback("Proof unconfirmed: " + drop.getItemName() + ". Check tile activity before resubmitting.");
+                requestBingoStatusRefresh(true);
             }
 
             @Override
-            public void onResponse(Call call, Response response) throws IOException
+            public void onFailure(Call call, IOException error)
+            {
+                if (!call.isCanceled()) retry();
+            }
+
+            @Override
+            public void onResponse(Call call, Response response)
             {
                 try (Response httpResponse = response)
                 {
-                    final String responseBody = httpResponse.body() != null ? httpResponse.body().string() : "";
+                    if (!dropContextCurrent(playerRsn, generation, scope)) return;
+                    final int code = httpResponse.code();
+                    if (code == 408 || code == 429 || code >= 500)
+                    {
+                        retry();
+                        return;
+                    }
                     if (!httpResponse.isSuccessful())
                     {
-                        log.warn("Bingo drop endpoint returned HTTP {}: {}", httpResponse.code(), responseBody);
+                        showUiFeedback("Proof rejected: " + drop.getItemName() + ". Check tile activity.");
                         return;
                     }
 
-                    final JsonObject responseJson = parseResponseJson(responseBody);
-                    final String outcome = jsonString(responseJson, "outcome");
-                    if ("matched".equals(outcome))
+                    final JsonObject result = parseResponseJson(httpResponse.body() == null ? "" : httpResponse.body().string());
+                    if (!dropContextCurrent(playerRsn, generation, scope)) return;
+                    final String outcome = jsonString(result, "outcome");
+                    if ("matched".equals(outcome) || "duplicate".equals(outcome))
                     {
-                        final String teamName = jsonString(responseJson, "teamName");
-                        final String memberRsn = jsonString(responseJson, "memberRsn");
-                        notifier.notify("ParentsGuild: bingo matched " + (teamName.isEmpty() ? "team" : teamName) + " / " + (memberRsn.isEmpty() ? playerRsn : memberRsn));
-                        if (!queueBingoActionBoardPatch(responseJson, playerRsn))
-                        {
-                            requestBingoStatusRefresh(true);
-                        }
-                        return;
+                        final String receipt = "Proof submitted: " + drop.getItemName();
+                        showUiFeedback(receipt);
+                        if ("matched".equals(outcome)) notifier.notify("ParentsGuild: " + receipt);
+                        if (!queueBingoActionBoardPatch(result, playerRsn)) requestBingoStatusRefresh(true);
                     }
-
-                    if ("duplicate".equals(outcome) || "no_match".equals(outcome))
+                    else if ("no_match".equals(outcome))
                     {
-                        final String reason = jsonString(responseJson, "reason");
-                        if (normalizeName(reason).contains("already complete"))
+                        if (normalizeName(jsonString(result, "reason")).contains("already complete"))
                         {
                             rememberCompletedDropItem(drop.getItemId());
                         }
-                        debugLog("Quiet bingo drop outcome={} item={} response={}", outcome, drop.getItemName(), responseBody);
-                        return;
+                        showUiFeedback("No eligible tile for " + drop.getItemName() + ". Check tile activity.");
                     }
-
-                    log.warn("Unexpected bingo drop response: {}", responseBody);
+                    else retry();
+                }
+                catch (IOException ex)
+                {
+                    retry();
                 }
             }
         });
@@ -6558,6 +6605,7 @@ public class ParentsGuildPlugin extends Plugin
             return cachedImage;
         }
 
+        if (boardImageRetryAfter.getOrDefault(imageUrl, 0L) > System.currentTimeMillis()) return null;
         if (queuedBoardImageUrls.add(imageUrl))
         {
             final Request request = new Request.Builder()
@@ -6573,6 +6621,7 @@ public class ParentsGuildPlugin extends Plugin
                     {
                         log.debug("Failed to load bingo board image {}", imageUrl, ex);
                     }
+                    deferBoardImageRetry(imageUrl);
                     queuedBoardImageUrls.remove(imageUrl);
                 }
 
@@ -6603,6 +6652,8 @@ public class ParentsGuildPlugin extends Plugin
                     }
                     finally
                     {
+                        if (bingoBoardImageCache.containsKey(imageUrl)) boardImageRetryAfter.remove(imageUrl);
+                        else deferBoardImageRetry(imageUrl);
                         queuedBoardImageUrls.remove(imageUrl);
                     }
                 }
@@ -6610,6 +6661,14 @@ public class ParentsGuildPlugin extends Plugin
         }
         return null;
     }
+
+    private void deferBoardImageRetry(String imageUrl)
+    {
+        final long now = System.currentTimeMillis();
+        boardImageRetryAfter.values().removeIf(deadline -> deadline <= now);
+        boardImageRetryAfter.put(imageUrl, now + TimeUnit.MINUTES.toMillis(1));
+    }
+
 
     private BufferedImage loadBoardTileImageFromCache(String imageUrl)
     {

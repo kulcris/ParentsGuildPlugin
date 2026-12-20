@@ -890,6 +890,12 @@ class ParentsGuildBoardPopup extends JFrame
                 drawCellItemImage(graphics, artwork, x + width / 10, imageTop, width - width / 5, imageBottom - imageTop, .9D);
             }
 
+            if (!race && cell.isCompleted())
+            {
+                graphics.setColor(new Color(0, 0, 0, 105));
+                graphics.fillRect(x + 2, y + 2, width - 3, height - 3);
+            }
+
             if (!pathway && !"blank".equals(cell.getTileType()))
             {
                 graphics.setFont(compact ? progressFont.deriveFont(Math.max(8F, Math.min(11F, width * .11F))) : progressFont);
