@@ -152,6 +152,31 @@ final class ParentsGuildUi
         return area;
     }
 
+    static javax.swing.Icon refreshIcon()
+    {
+        return new javax.swing.Icon()
+        {
+            @Override public int getIconWidth() { return 14; }
+            @Override public int getIconHeight() { return 14; }
+
+            @Override
+            public void paintIcon(java.awt.Component component, java.awt.Graphics graphics, int x, int y)
+            {
+                java.awt.Graphics2D g = (java.awt.Graphics2D) graphics.create();
+                try
+                {
+                    g.translate(x, y);
+                    g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+                    g.setColor(component.getForeground());
+                    g.setStroke(new java.awt.BasicStroke(1.6F, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                    g.drawArc(2, 2, 10, 10, 30, 310);
+                    g.drawPolyline(new int[]{8, 12, 12}, new int[]{5, 5, 1}, 3);
+                }
+                finally { g.dispose(); }
+            }
+        };
+    }
+
     static javax.swing.Icon clipboardIcon()
     {
         return new javax.swing.Icon()

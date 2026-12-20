@@ -51,11 +51,11 @@ class ParentsGuildBoardPopup extends JFrame
     private static final Color HEADER_COLOR = new Color(240, 232, 210);
     private static final Color TEAM_COLOR = new Color(214, 214, 214);
     private static final Color CELL_DEFAULT = new Color(27, 24, 18);
+    private static final Color CELL_BOTTOM = new Color(12, 11, 9);
     private static final Color CELL_BORDER = new Color(76, 67, 44);
     private static final Color TICK_COMPLETE = new Color(73, 224, 100);
     private static final Color TICK_PENDING = new Color(255, 218, 91);
     private static final Color TEXT_COLOR = Color.WHITE;
-    private static final Color BUTTON_BACKGROUND = new Color(207, 171, 78);
     private static final Color BUTTON_TEXT = new Color(18, 18, 18);
     private static final int PIECE_IMAGE_SIZE = 16;
     private static final int MAX_PIECE_DISPLAY_SIZE = 32;
@@ -67,6 +67,7 @@ class ParentsGuildBoardPopup extends JFrame
     private final JScrollPane boardScroll;
     private final JButton jumpToTaskButton = new JButton("Current Task");
     private final JToggleButton fitBoardButton = new JToggleButton("Fit Board", true);
+    private final JToggleButton showAllPathsButton = new JToggleButton("Show all paths");
     private final javax.swing.JTextArea syncStatus = new javax.swing.JTextArea();
     private final javax.swing.JTextArea metricBaselineWarning = new javax.swing.JTextArea(4, 24);
     private final JButton updateWomButton = new JButton("Update WOM");
@@ -85,6 +86,10 @@ class ParentsGuildBoardPopup extends JFrame
         this.plugin = plugin;
         tileDetailsPanel = new TileDetailsPanel(plugin, this::closeTileDetails);
         boardPanel = new BoardPanel(plugin, this::showTileDetails);
+        boardPanel.openNotes = cell -> {
+            showTileDetails(cell);
+            tileDetailsPanel.openNotes(cell, boardPanel);
+        };
         boardScroll = new JScrollPane(boardPanel);
         boardScroll.setBorder(null);
         boardScroll.getViewport().setBackground(BACKGROUND);
@@ -201,6 +206,9 @@ class ParentsGuildBoardPopup extends JFrame
             boardScroll.revalidate();
         });
         boardButtons.add(fitBoardButton);
+        showAllPathsButton.setToolTipText("Show every Snakes & Ladders snake and ladder path.");
+        showAllPathsButton.addActionListener(event -> boardPanel.setShowAllPaths(showAllPathsButton.isSelected()));
+        boardButtons.add(showAllPathsButton);
         jumpToTaskButton.setToolTipText("Select and reveal your current Snakes & Ladders task or a Bingo task you are working on.");
         jumpToTaskButton.addActionListener(event -> {
             ParentsGuildPlugin.BingoBoardCell cell = boardPanel.currentTask();
@@ -278,6 +286,11 @@ class ParentsGuildBoardPopup extends JFrame
             refreshingBoard = true;
             try { boardPanel.setBoardState(state); }
             finally { refreshingBoard = false; }
+            if (!state.isChutesLadders()) boardPanel.setShowAllPaths(false);
+            showAllPathsButton.setVisible(state.isChutesLadders());
+            showAllPathsButton.setSelected(boardPanel.isShowingAllPaths());
+            showAllPathsButton.getParent().revalidate();
+            showAllPathsButton.getParent().repaint();
             jumpToTaskButton.setEnabled(boardPanel.currentTask() != null);
             jumpToTaskButton.setToolTipText(boardPanel.currentTask() != null
                 ? "Select your current task and open its details."
@@ -342,10 +355,10 @@ class ParentsGuildBoardPopup extends JFrame
             final java.awt.Insets screenInsets = java.awt.Toolkit.getDefaultToolkit().getScreenInsets(getGraphicsConfiguration());
             final int screenHeight = getGraphicsConfiguration().getBounds().height - screenInsets.top - screenInsets.bottom - 24;
             final int chromeHeight = getHeight() - boardAndDetails.getHeight();
-            final int cols = Math.max(1, boardPanel.state.getColsCount());
+            final double cols = boardColumns(boardPanel.state);
             final int rows = Math.max(1, boardPanel.state.getRowsCount());
             final int gap = boardPanel.state.isChutesLadders() ? 0 : GRID_GAP;
-            final int cellSize = Math.max(48, Math.min(110, (boardAndDetails.getWidth() - 32 - (cols - 1) * gap) / cols));
+            final int cellSize = Math.max(48, Math.min(110, (int) ((boardAndDetails.getWidth() - 32 - (cols - 1) * gap) / cols)));
             final int boardHeight = Math.min(HEADER_HEIGHT + PANEL_PADDING * 4 + rows * cellSize + (rows - 1) * gap,
                 Math.max(100, screenHeight - chromeHeight - DETAILS_DRAWER_HEIGHT - 6));
             boardScroll.setMinimumSize(new Dimension(0, boardHeight));
@@ -362,11 +375,17 @@ class ParentsGuildBoardPopup extends JFrame
         }
     }
 
-    static int boardCellSize(int width, int height, int rows, int cols, int gap, boolean fit)
+    private static double boardColumns(ParentsGuildPlugin.BingoBoardState state)
     {
-        final int availableWidth = Math.max(1, width - PANEL_PADDING * 4 - gap * Math.max(0, cols - 1));
+        int turns = state.isChutesLadders() ? Math.max(0, Math.min(2, state.getRowsCount() - 1)) : 0;
+        return Math.max(1, state.getColsCount()) + turns * 0.5;
+    }
+
+    static int boardCellSize(int width, int height, int rows, double cols, int gap, boolean fit)
+    {
+        final double availableWidth = Math.max(1, width - PANEL_PADDING * 4 - gap * Math.max(0, cols - 1));
         final int availableHeight = Math.max(1, height - HEADER_HEIGHT - PANEL_PADDING * 4 - gap * Math.max(0, rows - 1));
-        return fit ? Math.max(1, Math.min(availableWidth / Math.max(1, cols), availableHeight / Math.max(1, rows))) : MIN_CELL_SIZE;
+        return fit ? Math.max(1, (int) Math.min(availableWidth / Math.max(1, cols), availableHeight / Math.max(1, rows))) : MIN_CELL_SIZE;
     }
 
     static int tileProgressValue(ParentsGuildPlugin.BingoBoardCell cell)
@@ -397,17 +416,48 @@ class ParentsGuildBoardPopup extends JFrame
         private final Consumer<ParentsGuildPlugin.BingoBoardCell> tileSelectionListener;
         private final List<ProofButtonTarget> proofButtonTargets = new ArrayList<>();
         private final List<TileTarget> tileTargets = new ArrayList<>();
+        private final Map<String, ParentsGuildPlugin.TileNote> notes = new HashMap<>();
+        private Consumer<ParentsGuildPlugin.BingoBoardCell> openNotes;
+        private ParentsGuildPlugin.BingoBoardCell hoveredTile;
+        private Rectangle notebook;
+        private long noteSession = -1;
+        private long nextNoteLoad;
+        private boolean loadingNotes;
+        private String noteError;
+        private Runnable notesReady;
         private final Map<Rectangle, String> pieceTooltips = new HashMap<>();
+        private final List<Rectangle> occupiedSquares = new ArrayList<>();
+        private Rectangle hoveredSquare;
         private final Map<BufferedImage, BufferedImage> centeredArtwork = new HashMap<>();
         private ParentsGuildPlugin.BingoBoardState state = ParentsGuildPlugin.BingoBoardState.hidden();
         private ParentsGuildPlugin.BingoBoardCell selectedCell;
         private boolean fitToViewport = true;
+        private boolean showAllPaths;
+        private ParentsGuildPlugin.BoardConnection hoveredConnection;
+        private ParentsGuildPlugin.BoardConnection pinnedConnection;
+
+        private long animationEndsAt;
+        private final List<RouteEndpointTarget> routeEndpointTargets = new ArrayList<>();
+        private final javax.swing.Timer routeAnimationTimer;
+
+        private static final int ROUTE_ANIMATION_MILLIS = 1800;
 
         void setFitToViewport(boolean fit)
         {
             fitToViewport = fit;
             revalidate();
             repaint();
+        }
+
+        void setShowAllPaths(boolean show)
+        {
+            showAllPaths = show;
+            repaint();
+        }
+
+        boolean isShowingAllPaths()
+        {
+            return showAllPaths;
         }
 
         ParentsGuildPlugin.BingoBoardCell currentTask()
@@ -437,14 +487,31 @@ class ParentsGuildBoardPopup extends JFrame
         {
             this.plugin = plugin;
             this.tileSelectionListener = tileSelectionListener;
+            routeAnimationTimer = new javax.swing.Timer(70, event -> {
+                if (System.currentTimeMillis() >= animationEndsAt)
+                {
+                    animationEndsAt = 0;
+                    ((javax.swing.Timer) event.getSource()).stop();
+                }
+                repaint();
+            });
+            routeAnimationTimer.setRepeats(true);
+            routeAnimationTimer.setInitialDelay(0);
             setBackground(BACKGROUND);
             setBorder(BorderFactory.createEmptyBorder(PANEL_PADDING, PANEL_PADDING, PANEL_PADDING, PANEL_PADDING));
-            setToolTipText("Submit manual screenshot proof");
+            setToolTipText("Take and submit screenshot");
             final MouseAdapter mouseAdapter = new MouseAdapter()
             {
                 @Override
                 public void mouseClicked(MouseEvent event)
                 {
+                    if (notebook != null && notebook.contains(event.getPoint()) && hoveredTile != null)
+                    {
+                        selectedCell = hoveredTile;
+                        openNotes.accept(selectedCell);
+                        repaint();
+                        return;
+                    }
                     final ParentsGuildPlugin.BingoBoardCell cell = cellForProofButton(event.getX(), event.getY());
                     if (cell != null)
                     {
@@ -453,7 +520,10 @@ class ParentsGuildBoardPopup extends JFrame
                     }
 
                     final ParentsGuildPlugin.BingoBoardCell selected = cellForTile(event.getX(), event.getY());
-                    if (selected != null)
+                    final ParentsGuildPlugin.BoardConnection route = routeAtPoint(event.getX(), event.getY());
+                    pinnedConnection = pinnedConnection == route ? null : route;
+                    repaint();
+                    if (selected != null && (route == null || route.getTo() == selected.getSquareNumber()))
                     {
                         selectedCell = selected;
                         tileSelectionListener.accept(selected);
@@ -464,25 +534,106 @@ class ParentsGuildBoardPopup extends JFrame
                 @Override
                 public void mouseMoved(MouseEvent event)
                 {
+                    Rectangle occupied = null;
+                    for (Rectangle square : occupiedSquares)
+                    {
+                        if (square.contains(event.getX(), event.getY()))
+                        {
+                            occupied = square;
+                            break;
+                        }
+                    }
+                    if (!java.util.Objects.equals(occupied, hoveredSquare))
+                    {
+                        hoveredSquare = occupied;
+                        repaint();
+                    }
+                    ParentsGuildPlugin.BingoBoardCell tile = cellForTile(event.getX(), event.getY());
+                    if (tile != hoveredTile)
+                    {
+                        hoveredTile = tile;
+                        notebook = null;
+                        if (canNote(tile)) refreshNotes();
+                        repaint();
+                    }
+                    ParentsGuildPlugin.BoardConnection nextHovered = routeAtPoint(event.getX(), event.getY());
+                    if (nextHovered != hoveredConnection)
+                    {
+                        hoveredConnection = nextHovered;
+                        repaint();
+                    }
                     setCursor(cellForProofButton(event.getX(), event.getY()) == null
-                        ? Cursor.getDefaultCursor()
+                        && hoveredConnection == null && (notebook == null || !notebook.contains(event.getPoint())) ? Cursor.getDefaultCursor()
                         : Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                 }
 
                 @Override
                 public void mouseExited(MouseEvent event)
                 {
+                    hoveredSquare = null;
+                    hoveredTile = null;
+                    notebook = null;
+                    hoveredConnection = null;
                     setCursor(Cursor.getDefaultCursor());
+                    repaint();
                 }
             };
             addMouseListener(mouseAdapter);
             addMouseMotionListener(mouseAdapter);
         }
 
+        private static boolean canNote(ParentsGuildPlugin.BingoBoardCell tile)
+        {
+            return tile != null && tile.isRevealed() && !tile.isCompleted()
+                && !java.util.Arrays.asList("blank", "origin_pathway", "wildcard").contains(tile.getTileType());
+        }
+
+        private void refreshNotes()
+        {
+            long session = plugin.noteSession();
+            if (session < 0 || loadingNotes || (noteSession == session && System.currentTimeMillis() < nextNoteLoad)) return;
+            noteSession = session;
+            loadingNotes = true;
+            noteError = null;
+            plugin.loadTileNotes(result -> finishNotes(session, result, null),
+                error -> finishNotes(session, java.util.Collections.emptyMap(), error));
+        }
+
+        private void finishNotes(long session, Map<String, ParentsGuildPlugin.TileNote> result, String error)
+        {
+            loadingNotes = false;
+            notes.clear();
+            if (plugin.noteSession() == session)
+            {
+                notes.putAll(result);
+                noteError = error;
+                nextNoteLoad = System.currentTimeMillis() + (error == null ? 30000 : 5000);
+            }
+            Runnable ready = notesReady;
+            notesReady = null;
+            if (ready != null) ready.run();
+            repaint();
+        }
+
         void setBoardState(ParentsGuildPlugin.BingoBoardState nextState)
         {
+            final boolean sameTeam = nextState != null && java.util.Objects.equals(state.getBingoName(), nextState.getBingoName())
+                && java.util.Objects.equals(state.getTeamName(), nextState.getTeamName());
+            final ParentsGuildPlugin.ChutesLaddersState oldRace = sameTeam ? state.getRace() : null;
+            final ParentsGuildPlugin.ChutesLaddersState nextRace = nextState == null ? null : nextState.getRace();
+            final ParentsGuildPlugin.BoardConnection oldPinned = sameTeam ? pinnedConnection : null;
             centeredArtwork.clear();
             state = nextState == null ? ParentsGuildPlugin.BingoBoardState.hidden() : nextState;
+            hoveredConnection = null;
+            hoveredTile = sameTeam && hoveredTile != null ? matchingTile(hoveredTile.getTileId()) : null;
+            notebook = null;
+            if (!sameTeam || noteSession != plugin.noteSession())
+            {
+                notes.clear();
+                nextNoteLoad = 0;
+            }
+            pinnedConnection = findConnection(nextRace, oldPinned);
+            animateObservedMove(oldRace, nextRace);
             if (selectedCell != null)
             {
                 selectedCell = matchingTile(selectedCell.getTileId());
@@ -490,6 +641,33 @@ class ParentsGuildBoardPopup extends JFrame
             }
             revalidate();
             repaint();
+        }
+
+        private void animateObservedMove(ParentsGuildPlugin.ChutesLaddersState oldRace,
+            ParentsGuildPlugin.ChutesLaddersState nextRace)
+        {
+            if (oldRace == null || nextRace == null)
+            {
+                routeAnimationTimer.stop();
+                animationEndsAt = 0;
+                return;
+            }
+            if (oldRace.getPosition() != nextRace.getPosition() && !nextRace.getLastTransitions().isEmpty())
+            {
+                animationEndsAt = System.currentTimeMillis() + ROUTE_ANIMATION_MILLIS;
+                routeAnimationTimer.restart();
+            }
+        }
+
+        private static ParentsGuildPlugin.BoardConnection findConnection(
+            ParentsGuildPlugin.ChutesLaddersState race, ParentsGuildPlugin.BoardConnection wanted)
+        {
+            if (race == null || wanted == null) return null;
+            for (ParentsGuildPlugin.BoardConnection connection : race.getConnections())
+            {
+                if (connection.getFrom() == wanted.getFrom() && connection.getTo() == wanted.getTo()) return connection;
+            }
+            return null;
         }
 
         private ParentsGuildPlugin.BingoBoardCell matchingTile(String tileId)
@@ -514,9 +692,15 @@ class ParentsGuildBoardPopup extends JFrame
         @Override
         public String getToolTipText(MouseEvent event)
         {
+            if (notebook != null && notebook.contains(event.getPoint()) && hoveredTile != null)
+            {
+                if (plugin.noteSession() < 0 || plugin.noteSession() != noteSession) return "Connect Discord to use team notes";
+                ParentsGuildPlugin.TileNote note = notes.get(hoveredTile.getTileId());
+                return note != null ? note.tooltip() : loadingNotes ? "Loading team notes..." : "Team notes unavailable";
+            }
             if (cellForProofButton(event.getX(), event.getY()) != null)
             {
-                return "Submit manual screenshot proof";
+                return "Take and submit screenshot";
             }
             for (Map.Entry<Rectangle, String> piece : pieceTooltips.entrySet())
             {
@@ -534,7 +718,7 @@ class ParentsGuildBoardPopup extends JFrame
             final int rows = Math.max(1, state.getRowsCount());
             final int gap = state.isChutesLadders() ? 0 : GRID_GAP;
             return new Dimension(
-                (MIN_CELL_SIZE * cols) + (gap * (cols - 1)) + (PANEL_PADDING * 4),
+                (int) (MIN_CELL_SIZE * boardColumns(state)) + (gap * (cols - 1)) + (PANEL_PADDING * 4),
                 HEADER_HEIGHT + (MIN_CELL_SIZE * rows) + (gap * (rows - 1)) + (PANEL_PADDING * 4)
             );
         }
@@ -571,6 +755,8 @@ class ParentsGuildBoardPopup extends JFrame
             proofButtonTargets.clear();
             tileTargets.clear();
             pieceTooltips.clear();
+            occupiedSquares.clear();
+            routeEndpointTargets.clear();
 
             if (state == null || !state.isVisible())
             {
@@ -583,7 +769,7 @@ class ParentsGuildBoardPopup extends JFrame
             final int cols = Math.max(1, state.getColsCount());
             final int rows = Math.max(1, state.getRowsCount());
             final int gap = state.isChutesLadders() ? 0 : GRID_GAP;
-            final int cellSize = boardCellSize(getWidth(), getHeight(), rows, cols, gap, fitToViewport);
+            final int cellSize = boardCellSize(getWidth(), getHeight(), rows, boardColumns(state), gap, fitToViewport);
 
             final Font originalFont = graphics.getFont();
             final Font titleFont = originalFont.deriveFont(Font.BOLD, 20F);
@@ -620,7 +806,8 @@ class ParentsGuildBoardPopup extends JFrame
             final List<List<ParentsGuildPlugin.BingoBoardCell>> grid = state.getGrid();
             if (state.isChutesLadders())
             {
-                renderRace(graphics, x + PANEL_PADDING, y + HEADER_HEIGHT, rows, cols, cellSize, cellFont, progressFont);
+                final int boardX = (int) ((getWidth() - boardColumns(state) * cellSize) / 2) + (rows > 2 ? cellSize / 2 : 0);
+                renderRace(graphics, boardX, y + HEADER_HEIGHT, rows, cols, cellSize, cellFont, progressFont);
                 return;
             }
             for (int rowIndex = 0; rowIndex < Math.min(rows, grid.size()); rowIndex++)
@@ -645,8 +832,42 @@ class ParentsGuildBoardPopup extends JFrame
             graphics.setFont(originalFont);
         }
 
+        private static void drawRowTurn(Graphics2D graphics, int edge, int top, int size, boolean right)
+        {
+            final Graphics2D turn = (Graphics2D) graphics.create();
+            try
+            {
+                turn.translate(edge, top);
+                turn.scale((right ? size : -size) / 48.0, size / 48.0);
+                turn.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                final java.awt.geom.Rectangle2D tile = new java.awt.geom.Rectangle2D.Double(0.5, 0.5, 23, 95);
+                turn.setPaint(new GradientPaint(0, 0, CELL_DEFAULT, 0, 96, CELL_BOTTOM));
+                turn.fill(tile);
+                turn.setColor(CELL_BORDER);
+                turn.setStroke(new BasicStroke(1F));
+                turn.draw(tile);
+                final java.awt.geom.Path2D arrow = new java.awt.geom.Path2D.Double();
+                arrow.moveTo(4, 72);
+                arrow.lineTo(10, 72);
+                arrow.quadTo(17, 72, 17, 65);
+                arrow.lineTo(17, 31);
+                arrow.quadTo(17, 24, 10, 24);
+                arrow.lineTo(9, 24);
+                turn.setColor(new Color(0xf3cc75));
+                turn.setStroke(new BasicStroke(1.6F, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                turn.draw(arrow);
+                turn.fillPolygon(new int[]{2, 10, 10}, new int[]{24, 20, 28}, 3);
+            }
+            finally { turn.dispose(); }
+        }
+
         private void renderRace(Graphics2D graphics, int x, int y, int rows, int cols, int size, Font cellFont, Font progressFont)
         {
+            for (int band = 1; band < rows; band++)
+            {
+                final boolean right = band % 2 == 1;
+                drawRowTurn(graphics, right ? x + cols * size : x, y + (rows - band - 1) * size, size, right);
+            }
             final ParentsGuildPlugin.ChutesLaddersState race = state.getRace();
             final Map<Integer, ParentsGuildPlugin.BingoBoardCell> cells = new HashMap<>();
             for (List<ParentsGuildPlugin.BingoBoardCell> row : state.getGrid())
@@ -666,12 +887,21 @@ class ParentsGuildBoardPopup extends JFrame
                 final int cellY = y + (rows - 1 - rowFromBottom) * size;
                 final Rectangle bounds = new Rectangle(cellX, cellY, size, size);
                 squares.put(number, bounds);
+                ParentsGuildPlugin.BoardConnection origin = null;
+                for (ParentsGuildPlugin.BoardConnection connection : race.getConnections())
+                {
+                    if (connection.getFrom() == number) origin = connection;
+                    if (connection.getFrom() == number || connection.getTo() == number)
+                    {
+                        routeEndpointTargets.add(new RouteEndpointTarget(bounds, connection));
+                    }
+                }
                 final ParentsGuildPlugin.BingoBoardCell cell = cells.get(number);
-                if (cell != null && cell.isRevealed() && !cell.getTileId().isEmpty())
+                if (origin == null && cell != null && cell.isRevealed() && !cell.getTileId().isEmpty())
                 {
                     tileTargets.add(new TileTarget(bounds, cell));
                     final Rectangle proof = drawCell(graphics, cell, cellX, cellY, size, size,
-                        cellFont, progressFont, cell == selectedCell || cell.isActionable());
+                        cellFont, progressFont, cell == selectedCell);
                     if (proof != null)
                     {
                         proofButtonTargets.add(new ProofButtonTarget(proof, cell));
@@ -679,10 +909,11 @@ class ParentsGuildBoardPopup extends JFrame
                 }
                 else
                 {
-                    graphics.setColor(CELL_DEFAULT);
+                    graphics.setPaint(new GradientPaint(cellX, cellY, CELL_DEFAULT, cellX, cellY + size, CELL_BOTTOM));
                     graphics.fill(bounds);
                     graphics.setColor(CELL_BORDER);
                     graphics.draw(bounds);
+                    if (origin != null) drawRouteOrigin(graphics, bounds, origin.getTo(), origin.getTo() > number);
                 }
             }
             graphics.setFont(progressFont);
@@ -690,9 +921,6 @@ class ParentsGuildBoardPopup extends JFrame
             {
                 final Rectangle bounds = square.getValue();
                 final String number = Integer.toString(square.getKey());
-                graphics.setColor(new Color(27, 24, 18));
-                graphics.fillRect(bounds.x + 2, bounds.y + 2, graphics.getFontMetrics().stringWidth(number) + 6,
-                    graphics.getFontMetrics().getHeight());
                 drawTextShadow(graphics, number, bounds.x + 5,
                     bounds.y + 2 + graphics.getFontMetrics().getAscent(), new Color(255, 225, 154));
             }
@@ -708,6 +936,12 @@ class ParentsGuildBoardPopup extends JFrame
                 if (bounds == null)
                 {
                     continue;
+                }
+                occupiedSquares.add(bounds);
+                final java.awt.Composite previous = graphics.getComposite();
+                if (bounds.equals(hoveredSquare))
+                {
+                    graphics.setComposite(java.awt.AlphaComposite.SrcOver.derive(0.2F));
                 }
                 final int availableHeight = Math.max(1, size - 24);
                 final int pieceSize = Math.min(MAX_PIECE_DISPLAY_SIZE,
@@ -738,17 +972,98 @@ class ParentsGuildBoardPopup extends JFrame
                         }
                     }
                 }
+                graphics.setComposite(previous);
             }
-            // Match the website: pathways stay in front of tile content and team pieces.
+            final long remaining = animationEndsAt - System.currentTimeMillis();
             for (ParentsGuildPlugin.BoardConnection connection : race.getConnections())
             {
                 final Rectangle from = squares.get(connection.getFrom());
                 final Rectangle to = squares.get(connection.getTo());
                 if (from != null && to != null && !from.equals(to))
                 {
-                    drawRoute(graphics, from, to, connection.getTo() > connection.getFrom());
+                    final boolean moving = remaining > 0 && race.getLastTransitions().contains(connection);
+                    final boolean selected = connection == hoveredConnection || connection == pinnedConnection;
+                    if (showAllPaths || selected || moving)
+                    {
+                        drawRoute(graphics, from, to, connection.getTo() > connection.getFrom());
+                        highlightRouteEndpoints(graphics, from, to, selected || moving && remaining % 600 > 300);
+                    }
                 }
             }
+            final Rectangle current = squares.get(race.getPosition());
+            if (current != null)
+            {
+                graphics.setStroke(new BasicStroke(1F));
+                graphics.setColor(new Color(96, 61, 8));
+                graphics.drawRect(current.x + 3, current.y + 3, size - 7, size - 7);
+                graphics.setStroke(new BasicStroke(3F));
+                graphics.setColor(new Color(255, 207, 69));
+                graphics.drawRect(current.x + 1, current.y + 1, size - 3, size - 3);
+            }
+        }
+
+        private ParentsGuildPlugin.BoardConnection routeAtPoint(int x, int y)
+        {
+            for (RouteEndpointTarget target : routeEndpointTargets)
+            {
+                if (target.bounds.contains(x, y)) return target.connection;
+            }
+            return null;
+        }
+
+        private static void highlightRouteEndpoints(Graphics2D graphics, Rectangle from, Rectangle to, boolean strong)
+        {
+            graphics.setColor(new Color(255, 239, 151, strong ? 175 : 105));
+            graphics.setStroke(new BasicStroke(strong ? 3F : 2F));
+            graphics.drawRect(from.x + 3, from.y + 3, from.width - 6, from.height - 6);
+            graphics.drawRect(to.x + 3, to.y + 3, to.width - 6, to.height - 6);
+        }
+
+        private static void drawRouteOrigin(Graphics2D graphics, Rectangle origin, int destination, boolean ladder)
+        {
+            final Graphics2D icon = (Graphics2D) graphics.create();
+            try
+            {
+                final int size = Math.max(12, origin.width / 2);
+                icon.translate(origin.getCenterX(), origin.getCenterY());
+                icon.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                icon.setColor(ladder ? new Color(158, 226, 128) : new Color(255, 174, 118));
+                icon.setFont(graphics.getFont().deriveFont(Font.BOLD, Math.max(10F, size * .3F)));
+                final String label = Integer.toString(destination);
+                final FontMetrics metrics = icon.getFontMetrics();
+                final int baseline = size / 2 + metrics.getAscent();
+                final int arrow = Math.max(7, metrics.getAscent() - 1);
+                final int left = -(metrics.stringWidth(label) + arrow + 2) / 2;
+                final int center = left + arrow / 2;
+                final int tip = ladder ? baseline - arrow : baseline;
+                final int wing = tip + (ladder ? 1 : -1) * arrow / 3;
+                icon.setStroke(new BasicStroke(Math.max(1.4F, arrow / 7F), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                icon.drawLine(center, baseline - arrow, center, baseline);
+                icon.drawLine(center, tip, center - arrow / 3, wing);
+                icon.drawLine(center, tip, center + arrow / 3, wing);
+                drawTextShadow(icon, label, left + arrow + 2, baseline, icon.getColor());
+                icon.scale(size / 32.0, size / 32.0);
+                icon.setStroke(new BasicStroke(ladder ? 2.5F : 4F, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                if (ladder)
+                {
+                    icon.rotate(Math.toRadians(23));
+                    icon.drawLine(-7, -14, -7, 14);
+                    icon.drawLine(7, -14, 7, 14);
+                    for (int y = -10; y <= 10; y += 5) icon.drawLine(-7, y, 7, y);
+                }
+                else
+                {
+                    final java.awt.geom.Path2D snake = new java.awt.geom.Path2D.Double();
+                    snake.moveTo(-11, -12);
+                    snake.curveTo(8, -15, 14, -6, -2, -3);
+                    snake.curveTo(-18, 0, -12, 6, 2, 7);
+                    icon.draw(snake);
+                    icon.fillOval(0, 2, 12, 10);
+                    icon.setColor(CELL_DEFAULT);
+                    icon.fillOval(6, 4, 3, 3);
+                }
+            }
+            finally { icon.dispose(); }
         }
 
         private static void drawRoute(Graphics2D graphics, Rectangle from, Rectangle to, boolean ladder)
@@ -832,18 +1147,18 @@ class ParentsGuildBoardPopup extends JFrame
         {
             final boolean race = cell.isChutesLadders();
             final boolean pathway = "origin_pathway".equals(cell.getTileType());
-            final Color fill = cell.isCompleted()
+            final Color fill = !race && cell.isCompleted()
                 ? new Color(43, 52, 29)
-                : (cell.isPending() ? new Color(53, 44, 24) : new Color(27, 24, 18));
+                : (cell.isPending() ? new Color(53, 44, 24) : CELL_DEFAULT);
             final BufferedImage backgroundImage = cell.getBackgroundImage();
-            graphics.setPaint(new GradientPaint(x, y, fill, x, y + height, new Color(12, 11, 9)));
+            graphics.setPaint(new GradientPaint(x, y, fill, x, y + height, CELL_BOTTOM));
             graphics.fillRect(x, y, width, height);
-            graphics.setColor(new Color(76, 67, 44));
+            graphics.setColor(CELL_BORDER);
             graphics.drawRect(x, y, width, height);
             if (!cell.isCompleted() && !cell.getWorkerNames().isEmpty())
             {
-                graphics.setColor(PANEL_BORDER);
-                graphics.fillOval(x + 5, y + (race ? 22 : 5), 7, 7);
+                graphics.setColor(TICK_COMPLETE);
+                graphics.fillOval(x + width - 12, y + 5, 7, 7);
             }
             if (selected)
             {
@@ -859,7 +1174,9 @@ class ParentsGuildBoardPopup extends JFrame
             final int maxLabelLines = tiny ? 1 : compact ? 2 : 3;
             final List<String> lines = wrapLines(metrics, pathway ? "" : safeLabel(cell.getLabel()), width - 14, maxLabelLines);
             graphics.setColor(TEXT_COLOR);
-            int textY = y + (race ? 22 : tiny ? 12 : compact ? 14 : 32);
+            int textY = y + (race
+                ? 1 + graphics.getFontMetrics(progressFont).getAscent() + metrics.getAscent()
+                : tiny ? 12 : compact ? 14 : 32);
             if (!race && !compact)
             {
                 graphics.setFont(progressFont.deriveFont(Math.max(9F, Math.min(13F, width * .08F))));
@@ -880,7 +1197,7 @@ class ParentsGuildBoardPopup extends JFrame
             }
 
             final boolean eligible = proofButtonEligible(cell);
-            final int reservedBottom = race ? 18 : compact ? 26 : 36;
+            final int reservedBottom = race ? 6 : compact ? 15 : 21;
             final int titleBottom = lines.isEmpty() ? y + 18 : textY - metrics.getHeight() + metrics.getDescent() + 4;
             final int imageTop = compact ? titleBottom : Math.max(y + 28, textY + 2);
             final int imageBottom = y + height - reservedBottom;
@@ -896,19 +1213,11 @@ class ParentsGuildBoardPopup extends JFrame
                 graphics.fillRect(x + 2, y + 2, width - 3, height - 3);
             }
 
-            if (!pathway && !"blank".equals(cell.getTileType()))
+            if (!race && !pathway && !"blank".equals(cell.getTileType()))
             {
                 graphics.setFont(compact ? progressFont.deriveFont(Math.max(8F, Math.min(11F, width * .11F))) : progressFont);
                 final FontMetrics progressMetrics = graphics.getFontMetrics();
                 final String trimmedProgress = trimToWidth(progressMetrics, progressText, width - (compact ? 8 : 42));
-                final int tickSize = race || compact ? 12 : 18;
-                final int tickX = x + (width - tickSize) / 2;
-                final int tickY = y + height - (race ? 15 : compact ? 25 : 34);
-                final Graphics2D tickGraphics = (Graphics2D) graphics.create();
-                tickGraphics.translate(tickX, tickY);
-                tickGraphics.scale(tickSize / 18D, tickSize / 18D);
-                drawStatusTick(tickGraphics, 0, 0, cell.isPending(), cell.isCompleted());
-                tickGraphics.dispose();
                 if (!trimmedProgress.isEmpty())
                 {
                     drawProgressText(graphics, progressMetrics, trimmedProgress,
@@ -916,13 +1225,26 @@ class ParentsGuildBoardPopup extends JFrame
                 }
             }
 
+            if (cell == hoveredTile && canNote(cell))
+            {
+                notebook = new Rectangle(x + width - 25, y + height - (eligible ? 49 : 25), 24, 24);
+                ParentsGuildPlugin.TileNote note = notes.get(cell.getTileId());
+                boolean filled = note != null && (!note.getStrategy().isEmpty() || !note.getHelp().isEmpty());
+                graphics.setColor(new Color(255, 211, 109, filled ? 255 : 120));
+                graphics.setStroke(new BasicStroke(1.6F));
+                graphics.drawRoundRect(notebook.x + 5, notebook.y + 3, 14, 17, 3, 3);
+                for (int i = 7; i <= 15; i += 4)
+                {
+                    graphics.drawLine(notebook.x + 3, notebook.y + i, notebook.x + 7, notebook.y + i);
+                    graphics.drawLine(notebook.x + 10, notebook.y + i, notebook.x + 16, notebook.y + i);
+                }
+            }
             if (!eligible)
             {
                 return null;
             }
 
-            final int proofButtonY = Math.min(y + height - 30, Math.max(y + 26, textY + 2));
-            final Rectangle proofButton = new Rectangle(x + width - 30, proofButtonY, 24, 24);
+            final Rectangle proofButton = new Rectangle(x + width - 25, y + height - 25, 24, 24);
             drawScreenshotButton(graphics, proofButton);
             return proofButton.intersection(new Rectangle(x, y, width, height));
         }
@@ -969,10 +1291,7 @@ class ParentsGuildBoardPopup extends JFrame
             try
             {
                 buttonGraphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                buttonGraphics.setColor(BUTTON_BACKGROUND);
-                buttonGraphics.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
-                buttonGraphics.setColor(BUTTON_TEXT);
-                buttonGraphics.drawRect(bounds.x, bounds.y, bounds.width - 1, bounds.height - 1);
+                buttonGraphics.setColor(new Color(255, 211, 109));
                 buttonGraphics.setStroke(new java.awt.BasicStroke(2F, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
                 buttonGraphics.drawRect(bounds.x + 5, bounds.y + 8, 14, 10);
                 buttonGraphics.drawLine(bounds.x + 8, bounds.y + 8, bounds.x + 10, bounds.y + 5);
@@ -986,26 +1305,6 @@ class ParentsGuildBoardPopup extends JFrame
             }
         }
 
-        private static void drawStatusTick(Graphics2D graphics, int x, int y, boolean pending, boolean completed)
-        {
-            final Graphics2D tickGraphics = (Graphics2D) graphics.create();
-            try
-            {
-                tickGraphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                tickGraphics.setColor(completed ? TICK_COMPLETE : (pending ? TICK_PENDING : new Color(236, 222, 174)));
-                tickGraphics.drawOval(x, y, 18, 18);
-                if (completed || pending)
-                {
-                    tickGraphics.setStroke(new java.awt.BasicStroke(2.4F, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                    tickGraphics.drawLine(x + 5, y + 9, x + 8, y + 12);
-                    tickGraphics.drawLine(x + 8, y + 12, x + 14, y + 5);
-                }
-            }
-            finally
-            {
-                tickGraphics.dispose();
-            }
-        }
 
         private static void drawCellItemImage(Graphics2D graphics, BufferedImage image, int x, int y, int width, int height, double imageFill)
         {
@@ -1123,6 +1422,18 @@ class ParentsGuildBoardPopup extends JFrame
                 this.cell = cell;
             }
         }
+
+        private static class RouteEndpointTarget
+        {
+            private final Rectangle bounds;
+            private final ParentsGuildPlugin.BoardConnection connection;
+
+            RouteEndpointTarget(Rectangle bounds, ParentsGuildPlugin.BoardConnection connection)
+            {
+                this.bounds = bounds;
+                this.connection = connection;
+            }
+        }
     }
 
     private static class DetailsBody extends JPanel implements Scrollable
@@ -1143,6 +1454,10 @@ class ParentsGuildBoardPopup extends JFrame
         private final JLabel artwork = new JLabel("", SwingConstants.CENTER);
         private final javax.swing.JProgressBar progressBar = new javax.swing.JProgressBar(0, 1000);
         private final JPanel progressSummary = new JPanel(new BorderLayout(8, 0));
+        private final JPanel noteEditor = new JPanel();
+        private final JPanel workerPanel = new JPanel();
+        private Map<String, ParentsGuildPlugin.WorkerPresence> displayedWorkers = java.util.Collections.emptyMap();
+        private long editorSession = -1;
         private final JPanel pendingProofs = new JPanel()
         {
             @Override public Dimension getMaximumSize() { return new Dimension(Integer.MAX_VALUE, getPreferredSize().height); }
@@ -1262,6 +1577,16 @@ class ParentsGuildBoardPopup extends JFrame
                     }
                 }
             });
+            noteEditor.setLayout(new javax.swing.BoxLayout(noteEditor, javax.swing.BoxLayout.Y_AXIS));
+            noteEditor.setOpaque(false);
+            noteEditor.setAlignmentX(LEFT_ALIGNMENT);
+            noteEditor.setVisible(false);
+            body.add(noteEditor);
+            workerPanel.setLayout(new javax.swing.BoxLayout(workerPanel, javax.swing.BoxLayout.Y_AXIS));
+            workerPanel.setOpaque(false);
+            workerPanel.setAlignmentX(LEFT_ALIGNMENT);
+            workerPanel.setVisible(false);
+            body.add(workerPanel);
             body.add(details);
             body.add(pendingProofs);
             detailsScroll.setViewportView(body);
@@ -1319,12 +1644,126 @@ class ParentsGuildBoardPopup extends JFrame
             details.revalidate();
         }
 
+        private javax.swing.JTextArea noteField(String label, String value)
+        {
+            JLabel caption = new JLabel(label);
+            noteEditor.add(caption);
+            noteEditor.add(Box.createVerticalStrut(4));
+            javax.swing.JTextArea field = new javax.swing.JTextArea(value, 3, 12);
+            caption.setLabelFor(field);
+            field.setOpaque(true);
+            field.setBackground(new Color(18, 18, 18));
+            field.setForeground(ParentsGuildUi.TEXT);
+            field.setCaretColor(ParentsGuildUi.ACCENT);
+            field.setBorder(BorderFactory.createEmptyBorder(5, 7, 5, 7));
+            field.setLineWrap(true);
+            field.setWrapStyleWord(true);
+            field.getAccessibleContext().setAccessibleName(label);
+            JScrollPane pane = new JScrollPane(field);
+            pane.setBorder(BorderFactory.createLineBorder(ParentsGuildUi.BORDER));
+            field.addFocusListener(new java.awt.event.FocusAdapter()
+            {
+                @Override public void focusGained(java.awt.event.FocusEvent event)
+                {
+                    pane.setBorder(BorderFactory.createLineBorder(ParentsGuildUi.ACCENT));
+                }
+
+                @Override public void focusLost(java.awt.event.FocusEvent event)
+                {
+                    pane.setBorder(BorderFactory.createLineBorder(ParentsGuildUi.BORDER));
+                }
+            });
+            pane.setAlignmentX(LEFT_ALIGNMENT);
+            pane.setMaximumSize(new Dimension(Integer.MAX_VALUE, 72));
+            noteEditor.add(pane);
+            noteEditor.add(Box.createVerticalStrut(8));
+            return field;
+        }
+
+        void openNotes(ParentsGuildPlugin.BingoBoardCell cell, BoardPanel board)
+        {
+            if (selectedCell == null || !cell.getTileId().equals(selectedCell.getTileId()) || selectedCell.isCompleted()) return;
+            editorSession = plugin.noteSession();
+            noteEditor.removeAll();
+            noteEditor.setVisible(true);
+            detailsScroll.getViewport().setViewPosition(new java.awt.Point());
+            if (editorSession < 0)
+            {
+                noteEditor.add(new JLabel("Connect Discord from Profile first."));
+            }
+            else
+            {
+                board.refreshNotes();
+                if (board.loadingNotes)
+                {
+                    noteEditor.add(new JLabel("Loading team notes..."));
+                    board.notesReady = () -> {
+                        if (noteEditor.isVisible() && editorSession == plugin.noteSession()) openNotes(cell, board);
+                    };
+                }
+                else
+                {
+                    ParentsGuildPlugin.TileNote note = board.notes.get(cell.getTileId());
+                    if (note == null) noteEditor.add(new JLabel(board.noteError == null ? "Notes unavailable for this tile." : "Unable to load notes. Try again."));
+                    else editNote(cell, board, note);
+                }
+            }
+            noteEditor.revalidate();
+            noteEditor.repaint();
+        }
+
+        private void editNote(ParentsGuildPlugin.BingoBoardCell cell, BoardPanel board, ParentsGuildPlugin.TileNote note)
+        {
+            javax.swing.JTextArea strategy = noteField("Shared notes", note.getStrategy());
+            javax.swing.JTextArea help = noteField("Help needed", note.getHelp());
+            javax.swing.JCheckBox priority = new javax.swing.JCheckBox("Team priority", note.isPriority());
+            if (!cell.isChutesLadders()) noteEditor.add(priority);
+            JButton save = new JButton("Save notes");
+            ParentsGuildUi.styleButton(save, true);
+            noteEditor.add(save);
+            JLabel result = new JLabel(" ");
+            noteEditor.add(result);
+            final long session = editorSession;
+            save.addActionListener(event -> {
+                if (plugin.noteSession() != session) return;
+                ParentsGuildPlugin.TileNote next = new ParentsGuildPlugin.TileNote(strategy.getText().trim(),
+                    help.getText().trim(), !cell.isChutesLadders() && priority.isSelected());
+                if (next.getStrategy().length() > 1000 || next.getHelp().length() > 1000)
+                {
+                    result.setText("Limit: 1000 characters per field.");
+                    return;
+                }
+                save.setEnabled(false);
+                result.setText("Saving...");
+                plugin.saveTileNote(cell.getTileId(), next, () -> {
+                    if (board.noteSession == session) board.notes.put(cell.getTileId(), next);
+                    result.setText("Saved");
+                    save.setEnabled(true);
+                    board.repaint();
+                }, error -> {
+                    result.setText("Not saved. Try again.");
+                    save.setEnabled(true);
+                });
+            });
+            SwingUtilities.invokeLater(strategy::requestFocusInWindow);
+        }
+
         void setCell(ParentsGuildPlugin.BingoBoardCell cell)
         {
             final boolean sameVisit = selectedCell != null && cell != null
                 && selectedCell.getTileId().equals(cell.getTileId())
                 && java.util.Objects.equals(selectedCell.getVisitId(), cell.getVisitId());
             final int previousCaret = sameVisit ? details.getCaretPosition() : 0;
+            if (!sameVisit || !cell.getWorkerNames().equals(selectedCell.getWorkerNames()))
+            {
+                displayedWorkers = java.util.Collections.emptyMap();
+                workerPanel.setVisible(false);
+            }
+            if (!sameVisit || cell.isCompleted() || editorSession != plugin.noteSession())
+            {
+                noteEditor.setVisible(false);
+                noteEditor.removeAll();
+            }
             selectedCell = cell;
             workingButton.setVisible(cell != null && cell.isActionable() && !cell.isCompleted()
                 && !"blank".equalsIgnoreCase(cell.getTileType()));
@@ -1349,9 +1788,11 @@ class ParentsGuildBoardPopup extends JFrame
             title.setToolTipText(title.getText());
             ParentsGuildUi.textChanged(title);
             type.setText(tileTypeLabel(cell.getTileType()));
+            status.setVisible(!cell.isChutesLadders() || (cell.isPending() && !cell.isCompleted()));
             status.setText(cell.isCompleted() ? "Complete" : (cell.isPending() ? "Pending approval" : "In progress"));
             status.setForeground(cell.isCompleted() ? TICK_COMPLETE : (cell.isPending() ? TICK_PENDING : TEAM_COLOR));
-            progress.setText(displayText(cell.getProgressText(), ""));
+            boolean showProgress = !cell.isChutesLadders() || (cell.isActionable() && !cell.isCompleted());
+            progress.setText(showProgress ? displayText(cell.getProgressText(), "") : "");
             progress.setToolTipText(progress.getText());
             progressBar.setVisible(!progress.getText().isEmpty());
             progressSummary.setVisible(!progress.getText().isEmpty());
@@ -1443,15 +1884,43 @@ class ParentsGuildBoardPopup extends JFrame
             {
                 return;
             }
-            plugin.loadBingoTileDetails(cell, html -> {
-                if (isDisplayable() && selectedCell == cell && !html.equals(renderedDetails))
-                {
-                    final int position = details.getCaretPosition();
-                    renderedDetails = html;
-                    details.setText(html);
-                    details.setCaretPosition(Math.min(position, details.getDocument().getLength()));
-                    resizeDetailsContent();
-                }
+            plugin.loadWorkerPresence(cell, workers -> {
+                if (!isDisplayable() || selectedCell != cell || workers.equals(displayedWorkers)) return;
+                displayedWorkers = workers;
+                workerPanel.removeAll();
+                workerPanel.add(detailsLabel("Working on this", HEADER_COLOR));
+                workers.forEach((name, presence) -> {
+                    final boolean online = presence == ParentsGuildPlugin.WorkerPresence.ONLINE;
+                    final boolean unknown = presence == ParentsGuildPlugin.WorkerPresence.UNKNOWN;
+                    final Color color = unknown ? new Color(0x999999) : online ? TICK_COMPLETE : new Color(0xe05a5a);
+                    final String statusText = unknown ? "Unknown" : online ? "Online" : "Offline";
+                    final JLabel worker = new JLabel();
+                    worker.putClientProperty("html.disable", Boolean.TRUE);
+                    worker.setText(name + " (" + statusText + ")");
+                    worker.setAlignmentX(LEFT_ALIGNMENT);
+                    worker.setIcon(new javax.swing.Icon()
+                    {
+                        @Override public int getIconWidth() { return 10; }
+                        @Override public int getIconHeight() { return 10; }
+                        @Override public void paintIcon(java.awt.Component c, Graphics g, int x, int y)
+                        {
+                            final Graphics2D dot = (Graphics2D) g.create();
+                            try
+                            {
+                                dot.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                                dot.setColor(color);
+                                dot.fillOval(x + 1, y + 1, 8, 8);
+                            }
+                            finally { dot.dispose(); }
+                        }
+                    });
+                    workerPanel.add(worker);
+                });
+                workerPanel.add(detailsLabel("Everyone on the team can still contribute.", ParentsGuildUi.MUTED));
+                workerPanel.add(Box.createVerticalStrut(8));
+                workerPanel.setVisible(true);
+                workerPanel.revalidate();
+                workerPanel.repaint();
             });
         }
 

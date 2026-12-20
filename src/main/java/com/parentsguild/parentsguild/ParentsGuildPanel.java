@@ -25,6 +25,7 @@ import java.time.format.FormatStyle;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -63,7 +64,7 @@ class ParentsGuildPanel extends PluginPanel
     private static final Color GREEN_GLOW = new Color(72, 204, 94);
     private static final ZoneId LOCAL_ZONE = ZoneId.systemDefault();
     private final ParentsGuildPlugin plugin;
-    private final JButton refreshButton = new JButton("Refresh");
+    private final JButton refreshButton = new JButton(ParentsGuildUi.refreshIcon());
     private final JButton boardButton = new JButton("Open Board");
     private final JButton updateWomButton = new JButton("Update WOM");
     private final JTabbedPane tabs = new JTabbedPane();
@@ -119,7 +120,7 @@ class ParentsGuildPanel extends PluginPanel
         titleLabel.setForeground(ParentsGuildUi.TEXT);
         titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD, 16F));
         titleLabel.setAlignmentX(LEFT_ALIGNMENT);
-        refreshButton.setText("\u21BB");
+        refreshButton.getAccessibleContext().setAccessibleName("Refresh");
         ParentsGuildUi.styleButton(refreshButton, false);
         refreshButton.setToolTipText("Refresh");
         refreshButton.setPreferredSize(new Dimension(34, 26));
@@ -160,7 +161,14 @@ class ParentsGuildPanel extends PluginPanel
         tabs.setTabLayoutPolicy(JTabbedPane.SCROLL_TAB_LAYOUT);
         tabs.addTab("Profile", buildScrollPane(profilePanel));
         eventTabs.setTabLayoutPolicy(JTabbedPane.WRAP_TAB_LAYOUT);
-        eventTabs.addTab("Upcoming", buildScrollPane(womEventsPanel));
+        final JPanel upcomingPanel = new JPanel(new BorderLayout(0, 8));
+        upcomingPanel.setOpaque(false);
+        final JButton hostEventButton = new JButton("Request to Host Event");
+        ParentsGuildUi.styleButton(hostEventButton, true);
+        hostEventButton.addActionListener(e -> plugin.openWebsiteHostEventRequest());
+        upcomingPanel.add(hostEventButton, BorderLayout.NORTH);
+        upcomingPanel.add(buildScrollPane(womEventsPanel), BorderLayout.CENTER);
+        eventTabs.addTab("Upcoming", upcomingPanel);
         eventTabs.setToolTipTextAt(0, "Upcoming events");
         eventTabs.addTab("Attendance", buildScrollPane(attendancePanel));
         eventTabs.setToolTipTextAt(1, "Take Attendance");
@@ -306,8 +314,6 @@ class ParentsGuildPanel extends PluginPanel
         {
             womEventsPanel.removeAll();
             final boolean hasEventData = (upcomingEvents != null && !upcomingEvents.isEmpty()) || !competitions.isEmpty();
-            womEventsPanel.add(linkButton("Request to Host Event", plugin::openWebsiteHostEventRequest));
-            womEventsPanel.add(Box.createVerticalStrut(8));
             if (!hasEventData)
             {
                 womEventsPanel.add(buildEmptyState(state.isLoading()));
@@ -627,6 +633,16 @@ class ParentsGuildPanel extends PluginPanel
             error -> onInboxFailure(dialog, generation, error));
     }
 
+    private void dismissNotification(ParentsGuildInboxState.Item item)
+    {
+        final JDialog dialog = inboxDialog;
+        if (dialog == null || !dialog.isDisplayable() || !inboxRefreshButton.isEnabled()) return;
+        final long generation = ++inboxRequestGeneration;
+        setInboxLoading(true);
+        plugin.dismissNotification(item.getId(), snapshot -> onInboxSuccess(dialog, generation, snapshot),
+            error -> onInboxFailure(dialog, generation, error));
+    }
+
     private void onInboxSuccess(JDialog dialog, long generation, ParentsGuildInboxState snapshot)
     {
         SwingUtilities.invokeLater(() -> {
@@ -696,7 +712,10 @@ class ParentsGuildPanel extends PluginPanel
         }
         else
         {
-            for (ParentsGuildInboxState.Item item : snapshot.getItems())
+            final List<ParentsGuildInboxState.Item> items = new ArrayList<>(snapshot.getItems());
+            items.sort(Comparator.comparing(item -> parseEventInstant(item.getCreatedAt()),
+                Comparator.nullsLast(Comparator.reverseOrder())));
+            for (ParentsGuildInboxState.Item item : items)
             {
                 inboxRows.add(buildInboxRow(item));
                 inboxRows.add(Box.createVerticalStrut(8));
@@ -710,7 +729,13 @@ class ParentsGuildPanel extends PluginPanel
 
     private JPanel buildInboxRow(ParentsGuildInboxState.Item item)
     {
-        final JPanel row = new JPanel();
+        final JPanel row = new JPanel()
+        {
+            @Override public Dimension getMaximumSize()
+            {
+                return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+            }
+        };
         row.setLayout(new BoxLayout(row, BoxLayout.Y_AXIS));
         row.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(CARD_BORDER),
             BorderFactory.createEmptyBorder(9, 10, 9, 10)));
@@ -720,7 +745,22 @@ class ParentsGuildPanel extends PluginPanel
         title.setForeground(HIGHLIGHT);
         title.setFont(title.getFont().deriveFont(Font.BOLD, 13F));
         title.setAlignmentX(LEFT_ALIGNMENT);
-        row.add(title);
+        final JPanel header = new JPanel(new BorderLayout(8, 0));
+        header.setOpaque(false);
+        header.setAlignmentX(LEFT_ALIGNMENT);
+        header.add(title, BorderLayout.CENTER);
+        final JPanel actions = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 4, 0));
+        actions.setOpaque(false);
+        if (item.getTarget() != null && !item.getTarget().trim().isEmpty())
+        {
+            actions.add(linkButton("Open", () -> plugin.openPluginNotification(item)));
+        }
+        final JButton dismiss = iconButton("X", "Dismiss notification", () -> dismissNotification(item));
+        dismiss.setPreferredSize(new Dimension(24, 24));
+        dismiss.setBorder(BorderFactory.createEmptyBorder());
+        actions.add(dismiss);
+        header.add(actions, BorderLayout.EAST);
+        row.add(header);
         final JTextArea message = wrappedTextArea(item.getMessage() == null ? "" : item.getMessage());
         message.setAlignmentX(LEFT_ALIGNMENT);
         row.add(Box.createVerticalStrut(4));
@@ -735,16 +775,6 @@ class ParentsGuildPanel extends PluginPanel
             date.setAlignmentX(LEFT_ALIGNMENT);
             row.add(date);
         }
-        if (item.getTarget() != null && !item.getTarget().trim().isEmpty())
-        {
-            final JButton open = new JButton("Open");
-            ParentsGuildUi.styleButton(open, false);
-            open.setAlignmentX(LEFT_ALIGNMENT);
-            open.addActionListener(event -> plugin.openPluginNotification(item));
-            row.add(Box.createVerticalStrut(5));
-            row.add(open);
-        }
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, row.getPreferredSize().height));
         return row;
     }
 
@@ -1050,7 +1080,9 @@ class ParentsGuildPanel extends PluginPanel
         boardActions.setLayout(new BoxLayout(boardActions, BoxLayout.Y_AXIS));
         boardActions.setOpaque(false);
         boardActions.setAlignmentX(LEFT_ALIGNMENT);
-        boardActions.add(linkButton("Open Website Board", plugin::openWebsiteBingoBoard));
+        final JButton websiteButton = linkButton("Open Website Board", plugin::openWebsiteBingoBoard);
+        websiteButton.setMaximumSize(boardButton.getMaximumSize());
+        boardActions.add(websiteButton);
         boardActions.add(Box.createVerticalStrut(6));
         updateWomButton.setAlignmentX(LEFT_ALIGNMENT);
         boardActions.add(updateWomButton);

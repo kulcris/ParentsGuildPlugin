@@ -54,6 +54,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import javax.imageio.ImageIO;
 import javax.inject.Inject;
@@ -143,6 +145,7 @@ public class ParentsGuildPlugin extends Plugin
     private static final int LOCATION_HEARTBEAT_INTERVAL_SECONDS = 180;
     private static final int BINGO_STATUS_REFRESH_SECONDS = 60;
     private static final int CLAN_CHAT_RELAY_POLL_SECONDS = 10;
+    private static final Pattern COFFER_AMOUNT = Pattern.compile("<int_0=([0-9]{1,10})>");
     private static final int PLUGIN_SYNC_PROTOCOL_VERSION = 2;
     private static final int PLUGIN_SYNC_ACTIVE_SECONDS = 60;
     private static final int PLUGIN_SYNC_PANEL_SECONDS = 300;
@@ -1064,7 +1067,8 @@ public class ParentsGuildPlugin extends Plugin
         {
             senderName = cleanText(event.getSender());
         }
-        final String message = cleanText(event.getMessage());
+        final String message = event.getType() == ChatMessageType.CLAN_MESSAGE
+            ? clanBroadcastText(event.getMessage()) : cleanText(event.getMessage());
         final boolean memberMessage = (event.getType() == ChatMessageType.CLAN_CHAT || event.getType() == ChatMessageType.CLAN_GUEST_CHAT)
             && isConfiguredClanChatChannel(event.getType());
         final boolean achievementBroadcast = event.getType() == ChatMessageType.CLAN_MESSAGE
@@ -1085,6 +1089,20 @@ public class ParentsGuildPlugin extends Plugin
         final String relayRsn = currentLocalPlayerName();
         final String resolvedSenderName = senderName;
         clanChatRelayExecutor.execute(() -> submitClanChatRelayMessage(endpoint, achievementBroadcast ? "Clan Achievement" : resolvedSenderName, message, achievementBroadcast, relayRsn));
+    }
+
+    static String clanBroadcastText(String raw)
+    {
+        // The client inserts the amount at the spacer when rendering coffer broadcasts.
+        if (raw != null && raw.contains("coffer") && raw.contains("<int_0:spacer>"))
+        {
+            final Matcher amount = COFFER_AMOUNT.matcher(raw);
+            if (amount.find())
+            {
+                raw = raw.replace("<int_0:spacer>", String.format(Locale.US, "%,d", Long.parseLong(amount.group(1))));
+            }
+        }
+        return cleanText(raw);
     }
 
     private static boolean isClanChatInstruction(String message)
@@ -1121,6 +1139,12 @@ public class ParentsGuildPlugin extends Plugin
         payload.addProperty("message", message);
         payload.addProperty("system", system);
         payload.addProperty("relayRsn", relayRsn);
+        if (system && message.endsWith("into the coffer.") && endpoint.startsWith("https://")
+            && isAttendancePairingConfigured(relayRsn))
+        {
+            payload.addProperty("pairingId", attendancePairingId());
+            payload.addProperty("pairingSecret", attendancePairingSecret());
+        }
         final Request request = new Request.Builder()
             .url(endpoint)
             .header("Accept", "application/json")
@@ -3079,19 +3103,26 @@ public class ParentsGuildPlugin extends Plugin
 
     void loadPluginInbox(Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
     {
-        requestPluginAccount("inbox", new JsonObject(), result -> {
-            final ParentsGuildInboxState state = parsePluginInbox(jsonObject(result, "inbox"));
-            unreadPluginNotifications = state.getUnreadCount();
-            pushPanelState();
-            onSuccess.accept(state);
-        }, onFailure);
+        requestInbox("inbox", new JsonObject(), onSuccess, onFailure);
+    }
+
+    void dismissNotification(String id, Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
+    {
+        final JsonObject extra = new JsonObject();
+        extra.addProperty("notificationId", id);
+        requestInbox("dismissNotification", extra, onSuccess, onFailure);
     }
 
     void markPluginInboxRead(long throughId, Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
     {
         final JsonObject extra = new JsonObject();
         extra.addProperty("throughId", Math.max(0L, throughId));
-        requestPluginAccount("markRead", extra, result -> {
+        requestInbox("markRead", extra, onSuccess, onFailure);
+    }
+
+    private void requestInbox(String action, JsonObject extra, Consumer<ParentsGuildInboxState> onSuccess, Consumer<String> onFailure)
+    {
+        requestPluginAccount(action, extra, result -> {
             final ParentsGuildInboxState state = parsePluginInbox(jsonObject(result, "inbox"));
             unreadPluginNotifications = state.getUnreadCount();
             pushPanelState();
@@ -3114,6 +3145,50 @@ public class ParentsGuildPlugin extends Plugin
         }
         return new ParentsGuildInboxState(Math.max(0, jsonInt(inbox, "unreadCount")),
             Math.max(0L, jsonLong(inbox, "throughId")), items);
+    }
+
+    @Value
+    static class TileNote
+    {
+        String strategy;
+        String help;
+        boolean priority;
+
+        String tooltip()
+        {
+            String text = strategy + (help.isEmpty() ? "" : "\nHelp requested: " + help);
+            return text.trim().isEmpty() ? "Add a team note" : "<html><body width='220'>" + escapeTooltipHtml(text.trim()) + "</body></html>";
+        }
+    }
+
+    long noteSession()
+    {
+        return gameActionsAvailable() && isAttendancePairingConfigured(gameAccount) ? gameAccountGeneration : -1;
+    }
+
+    void loadTileNotes(Consumer<Map<String, TileNote>> success, Consumer<String> failure)
+    {
+        requestPluginAccount("tileNotes", new JsonObject(), response -> {
+            Map<String, TileNote> notes = new HashMap<>();
+            for (JsonElement entry : jsonArray(response, "notes"))
+            {
+                if (!entry.isJsonObject()) continue;
+                JsonObject item = entry.getAsJsonObject();
+                notes.put(jsonString(item, "id"), new TileNote(jsonString(item, "strategy"),
+                    jsonString(item, "help"), jsonBoolean(item, "priority")));
+            }
+            success.accept(notes);
+        }, failure);
+    }
+
+    void saveTileNote(String tileId, TileNote note, Runnable success, Consumer<String> failure)
+    {
+        JsonObject request = new JsonObject();
+        request.addProperty("tileId", tileId);
+        request.addProperty("strategy", note.getStrategy());
+        request.addProperty("help", note.getHelp());
+        request.addProperty("priority", note.isPriority());
+        requestPluginAccount("saveTileNotes", request, response -> success.run(), failure);
     }
 
     private void requestPluginAccount(String action, JsonObject extra, Consumer<JsonObject> onSuccess, Consumer<String> onFailure)
@@ -6006,10 +6081,10 @@ public class ParentsGuildPlugin extends Plugin
         return tasks;
     }
 
-    private ChutesLaddersState parseChutesLadders(JsonObject race)
+    private static List<BoardConnection> parseBoardConnections(JsonArray entries)
     {
         final List<BoardConnection> connections = new ArrayList<>();
-        for (JsonElement entry : jsonArray(race, "connections"))
+        for (JsonElement entry : entries)
         {
             if (entry.isJsonObject())
             {
@@ -6017,6 +6092,17 @@ public class ParentsGuildPlugin extends Plugin
                 connections.add(new BoardConnection(jsonInt(connection, "from"), jsonInt(connection, "to")));
             }
         }
+        return connections;
+    }
+
+    private ChutesLaddersState parseChutesLadders(JsonObject race)
+    {
+        final List<BoardConnection> connections = parseBoardConnections(jsonArray(race, "connections"));
+        final JsonArray history = jsonArray(race, "history");
+        final JsonElement last = history.size() > 0 ? history.get(history.size() - 1) : null;
+        final List<BoardConnection> transitions = last != null && last.isJsonObject()
+            && jsonInt(last.getAsJsonObject(), "position") == jsonInt(race, "position")
+            ? parseBoardConnections(jsonArray(last.getAsJsonObject(), "transitions")) : Collections.emptyList();
         final List<BoardPiece> pieces = new ArrayList<>();
         final String websiteBase = resolveEndpointBase(config.websiteBaseUrl());
         for (JsonElement entry : jsonArray(race, "pieces"))
@@ -6038,7 +6124,7 @@ public class ParentsGuildPlugin extends Plugin
             }
         }
         return new ChutesLaddersState(jsonInt(race, "position"), jsonString(race, "status"),
-            jsonString(race, "visitId"), jsonString(race, "currentTileId"), jsonInt(race, "finishPlace"), visited, pieces, connections);
+            jsonString(race, "visitId"), jsonString(race, "currentTileId"), jsonInt(race, "finishPlace"), visited, pieces, connections, transitions);
     }
 
     private static String configuredPieceUrl(String websiteBase, String pieceUrl)
@@ -6308,7 +6394,9 @@ public class ParentsGuildPlugin extends Plugin
         return names;
     }
 
-    void loadBingoTileDetails(BingoBoardCell cell, Consumer<String> callback)
+    enum WorkerPresence { ONLINE, OFFLINE, UNKNOWN }
+
+    void loadWorkerPresence(BingoBoardCell cell, Consumer<Map<String, WorkerPresence>> callback)
     {
         clientThread.invoke(() -> {
             final ClanChannel channel = client.getClanChannel();
@@ -6319,19 +6407,13 @@ public class ParentsGuildPlugin extends Plugin
             {
                 channel.getMembers().forEach(member -> onlineNames.add(normalizeName(member.getName())));
             }
-            final List<String> workers = new ArrayList<>();
+            final Map<String, WorkerPresence> workers = new java.util.LinkedHashMap<>();
             for (String name : cell.getWorkerNames())
             {
                 final boolean online = onlineNames.contains(normalizeName(name));
-                final String color = !available ? "999999" : online ? "49e064" : "e05a5a";
-                final String status = !available ? "Unknown" : online ? "Online" : "Offline";
-                workers.add("<font color='#" + color + "'>&#9679;</font> " + escapeTooltipHtml(name)
-                    + " <small>(" + status + ")</small>");
+                workers.put(name, !available ? WorkerPresence.UNKNOWN : online ? WorkerPresence.ONLINE : WorkerPresence.OFFLINE);
             }
-            final String workerSection = workers.isEmpty() ? "" : "<b>Working on this</b><br>"
-                + String.join("<br>", workers) + "<br>Everyone on the team can still contribute.<br><br>";
-            final String html = "<html>" + workerSection + cell.getDetailsText().replaceFirst("<html>", "");
-            SwingUtilities.invokeLater(() -> callback.accept(html));
+            SwingUtilities.invokeLater(() -> callback.accept(workers));
         });
     }
 
@@ -6553,7 +6635,8 @@ public class ParentsGuildPlugin extends Plugin
         {
             return loadBoardTileImage(boardMetricIconUrl(endpoint, metricKey));
         }
-        return boardItemImage(endpoint, jsonInt(tile, "dropItemId"));
+        return "drop".equals(normalizeName(jsonString(tile, "tileType")))
+            ? boardItemImage(endpoint, jsonInt(tile, "dropItemId")) : null;
     }
 
     private BufferedImage boardItemImage(String endpoint, int itemId)
@@ -6582,7 +6665,7 @@ public class ParentsGuildPlugin extends Plugin
     {
         if ("computed:overall_xp".equals(metricKey))
         {
-            try { return URI.create(endpoint).resolve("/assets/wom-icon.png").toString(); }
+            try { return URI.create(endpoint).resolve("/assets/wom-icon.png?v=00de83700b").toString(); }
             catch (IllegalArgumentException ex) { return ""; }
         }
         if (metricKey.startsWith("skill:") || metricKey.startsWith("boss:") || metricKey.startsWith("activity:"))
@@ -8080,6 +8163,7 @@ public class ParentsGuildPlugin extends Plugin
     }
 
     @Value
+    @lombok.AllArgsConstructor
     static class ChutesLaddersState
     {
         int position;
@@ -8090,6 +8174,13 @@ public class ParentsGuildPlugin extends Plugin
         Set<Integer> visitedSquares;
         List<BoardPiece> pieces;
         List<BoardConnection> connections;
+        List<BoardConnection> lastTransitions;
+
+        ChutesLaddersState(int position, String status, String visitId, String currentTileId, int finishPlace,
+            Set<Integer> visitedSquares, List<BoardPiece> pieces, List<BoardConnection> connections)
+        {
+            this(position, status, visitId, currentTileId, finishPlace, visitedSquares, pieces, connections, Collections.emptyList());
+        }
 
         String displayStatus()
         {

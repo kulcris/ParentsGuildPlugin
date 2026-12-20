@@ -76,6 +76,16 @@ Relayed Discord messages are visible in game only to people using the plugin. Ol
 
 ## Changelog
 
+### Team notes, clearer boards and notifications
+
+- **Team notes:** Connect Discord from Profile, then hover over a tile and click the notebook to share a plan or ask for help. Bingo teams can also mark a tile as a priority.
+- **Snakes & Ladders:** Gold arrows show where the next row starts. Hover over a route marker to trace its path, click to pin it, or select **Show all paths**. Your team's moves briefly highlight the route taken.
+- **Easier-to-read tiles:** The current task has a stronger gold outline. Hovering fades team pieces so you can see the artwork underneath. Snakes & Ladders no longer marks squares as permanently complete because you can land on them again.
+- **Proof uploads:** Hover over the camera to see what it does. The board and website buttons now line up in the sidebar.
+- **Notifications:** Newest messages appear first. Use the X to dismiss a single notification. Long messages no longer push the Open button out of view.
+- **Events and controls:** The gold **Request to Host Event** button stays above upcoming events. The refresh icon no longer relies on a font symbol that could display incorrectly on macOS.
+- **Clan coffer:** Relayed coffer messages now include the GP amount when the game provides it, so your clan website can match deposits to game buy-ins.
+
 ### Automatic proof recovery and board updates
 
 - Matching drops show a brief upload message, then a receipt when the website accepts the proof. Submission does not mean approval.
