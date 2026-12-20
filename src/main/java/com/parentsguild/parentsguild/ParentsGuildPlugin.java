@@ -6664,11 +6664,26 @@ public class ParentsGuildPlugin extends Plugin
 
     private void deferBoardImageRetry(String imageUrl)
     {
-        final long now = System.currentTimeMillis();
-        boardImageRetryAfter.values().removeIf(deadline -> deadline <= now);
-        boardImageRetryAfter.put(imageUrl, now + TimeUnit.MINUTES.toMillis(1));
+        final ScheduledExecutorService owner = womExecutor;
+        if (owner == null || owner.isShutdown()) return;
+        final long delay = TimeUnit.MINUTES.toMillis(1);
+        final long deadline = System.currentTimeMillis() + delay;
+        boardImageRetryAfter.put(imageUrl, deadline);
+        try
+        {
+            owner.schedule(() -> {
+                // Recheck only artwork still used on the current board, even if its revision is unchanged.
+                if (owner == womExecutor && boardImageRetryAfter.remove(imageUrl, deadline))
+                {
+                    requestBingoBoardImageRefresh();
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        }
+        catch (RejectedExecutionException ignored)
+        {
+            boardImageRetryAfter.remove(imageUrl, deadline);
+        }
     }
-
 
     private BufferedImage loadBoardTileImageFromCache(String imageUrl)
     {

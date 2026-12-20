@@ -80,7 +80,7 @@ Relayed Discord messages are visible in game only to people using the plugin. Ol
 
 - Matching drops show a brief upload message, then a receipt when the website accepts the proof. Submission does not mean approval.
 - On supported websites, temporary failures retry twice with the original screenshot. If the receipt is still unknown, check tile activity before submitting manually.
-- Unavailable artwork waits a minute before another download attempt.
+- If tile artwork fails to load, the plugin automatically retries after one minute, even if the board hasn't changed. No manual refresh is needed.
 - Completed Bingo tiles are dimmed so unfinished tasks stand out. Checkmarks and progress stay bright. Snakes & Ladders is unchanged.
 
 ### Reward counts and larger item grids
